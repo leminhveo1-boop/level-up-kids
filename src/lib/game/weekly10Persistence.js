@@ -79,6 +79,12 @@ export async function dispatchDailyReset({
     lastResetDate: s.lastResetDate,
     tasks: s.tasks,
     tasksRevision: rev,
+    points: s.points,
+    heroCoins: s.heroCoins,
+    trustScore: s.trustScore,
+    treeGrowth: s.treeGrowth,
+    allowance: s.allowance,
+    rewards: s.rewards,
     journey: s.journey,
     streak: s.streak,
     streakFreezes: s.streakFreezes,
@@ -88,7 +94,6 @@ export async function dispatchDailyReset({
     lastGraduation: s.lastGraduation,
     journeysCompleted: s.journeysCompleted,
     lastJourneyCompleted: s.lastJourneyCompleted,
-    allowance: s.allowance,
     energy: s.energy,
     pets: s.pets,
     bossHp: s.bossHp,
@@ -146,12 +151,14 @@ export async function dispatchDailyReset({
             tasksRevision: data.current_tasks_revision,
             ...(data.current_timetable !== undefined ? { timetable: data.current_timetable } : {}),
             ...(data.current_journey !== undefined ? { journey: data.current_journey } : {}),
+            ...(data.current_last_reset_date ? { lastResetDate: data.current_last_reset_date } : {}),
           }
         : null,
       result: {
         success: false,
         error: data?.error || "RPC_REJECTED",
         currentTasksRevision: data?.current_tasks_revision,
+        currentLastResetDate: data?.current_last_reset_date,
       },
     };
   }
@@ -163,17 +170,32 @@ export async function dispatchDailyReset({
         lastResetDate: data.lastResetDate,
         tasks: Array.isArray(data.tasks) ? data.tasks : prevState.tasks,
         tasksRevision: nextTasksRev,
+        ...(data.points !== undefined ? { points: data.points } : {}),
+        ...(data.heroCoins !== undefined ? { heroCoins: data.heroCoins } : {}),
+        ...(data.trustScore !== undefined ? { trustScore: data.trustScore } : {}),
+        ...(data.treeGrowth !== undefined ? { treeGrowth: data.treeGrowth } : {}),
+        ...(data.allowance !== undefined ? { allowance: data.allowance } : {}),
+        ...(Array.isArray(data.rewards) ? { rewards: data.rewards } : {}),
+        ...(data.journey !== undefined ? { journey: data.journey } : {}),
+        ...(Array.isArray(data.journeysCompleted) ? { journeysCompleted: data.journeysCompleted } : {}),
+        ...(data.lastJourneyCompleted !== undefined ? { lastJourneyCompleted: data.lastJourneyCompleted } : {}),
       },
       result: { success: true, noop: true, tasksRevision: nextTasksRev },
     };
   }
 
-  // Chỉ merge đúng các field Daily Reset ĐÃ ĐƯỢC SERVER XÁC NHẬN (không bao giờ spread resetState hay ghi đè weekly10)
+  // Chỉ merge đúng các field Daily Reset & escrow rewards ĐÃ ĐƯỢC SERVER XÁC NHẬN (không bao giờ spread resetState hay ghi đè weekly10)
   return {
     committedPatch: {
       lastResetDate: data.lastResetDate,
       tasks: Array.isArray(data.tasks) ? data.tasks : prevState.tasks,
       tasksRevision: nextTasksRev,
+      ...(data.points !== undefined ? { points: data.points } : {}),
+      ...(data.heroCoins !== undefined ? { heroCoins: data.heroCoins } : {}),
+      ...(data.trustScore !== undefined ? { trustScore: data.trustScore } : {}),
+      ...(data.treeGrowth !== undefined ? { treeGrowth: data.treeGrowth } : {}),
+      ...(data.allowance !== undefined ? { allowance: data.allowance } : {}),
+      ...(Array.isArray(data.rewards) ? { rewards: data.rewards } : {}),
       ...(data.journey !== undefined ? { journey: data.journey } : {}),
       ...(data.streak !== undefined ? { streak: data.streak } : {}),
       ...(data.streakFreezes !== undefined ? { streakFreezes: data.streakFreezes } : {}),
@@ -182,7 +204,6 @@ export async function dispatchDailyReset({
       ...(data.lastGraduation !== undefined ? { lastGraduation: data.lastGraduation } : {}),
       ...(Array.isArray(data.journeysCompleted) ? { journeysCompleted: data.journeysCompleted } : {}),
       ...(data.lastJourneyCompleted !== undefined ? { lastJourneyCompleted: data.lastJourneyCompleted } : {}),
-      ...(data.allowance !== undefined ? { allowance: data.allowance } : {}),
       ...(data.energy !== undefined ? { energy: data.energy } : {}),
       ...(Array.isArray(data.pets) ? { pets: data.pets } : {}),
       ...(data.bossHp !== undefined ? { bossHp: data.bossHp } : {}),
@@ -192,7 +213,72 @@ export async function dispatchDailyReset({
       remindersToday: 0,
       todayReview: null,
     },
-    result: { success: true, committedByServer: true, tasksRevision: nextTasksRev },
+    result: {
+      success: true,
+      committedByServer: true,
+      tasksRevision: nextTasksRev,
+      releasedPoints: data.releasedPoints || 0,
+      releasedCoins: data.releasedCoins || 0,
+      pendingApprovedCount: data.pendingApprovedCount || 0,
+    },
+  };
+}
+
+/**
+ * P0-02 (C7): Thực thi Daily Reset với cơ chế bounded retry (tối đa `maxRetries = 2` lần)
+ * sau `CONFLICT_STALE_TASKS_REVISION`: đồng bộ revision mới nhất từ server, recompute `resetState`,
+ * dừng ngay nếu server đã reset ngày hôm nay (`currentLastResetDate === todayStr`) — đảm bảo không cấp thưởng 2 lần.
+ */
+export async function runDailyResetWithBoundedRetry({
+  supabase,
+  isCloudChild,
+  childId,
+  initialState,
+  todayStr,
+  computeResetState,
+  maxRetries = 2,
+}) {
+  let working = initialState;
+  let attempts = 0;
+
+  while (attempts <= maxRetries) {
+    attempts += 1;
+    const resetState = { ...computeResetState(working), lastResetDate: todayStr };
+    const res = await dispatchDailyReset({
+      supabase,
+      isCloudChild,
+      childId,
+      prevState: working,
+      resetState,
+      eventId: `daily_reset_${todayStr}_a${attempts}`,
+    });
+
+    if (res.result?.success) {
+      return { ...res, attempts };
+    }
+
+    if (res.result?.error === "CONFLICT_STALE_TASKS_REVISION" && res.syncedFromServer && res.conflictPatch) {
+      working = { ...working, ...res.conflictPatch };
+      if (res.result?.currentLastResetDate === todayStr) {
+        // Server đã reset ngày hôm nay bởi thiết bị khác → dừng ngay, không retry, không cấp thưởng lặp
+        return {
+          syncedFromServer: true,
+          committedPatch: res.conflictPatch,
+          result: { success: true, noop: true, tasksRevision: res.conflictPatch.tasksRevision },
+          attempts,
+        };
+      }
+      continue;
+    }
+
+    return { ...res, attempts };
+  }
+
+  return {
+    syncedFromServer: true,
+    conflictPatch: { tasks: working.tasks, tasksRevision: working.tasksRevision },
+    result: { success: false, error: "MAX_DAILY_RESET_RETRIES_EXCEEDED" },
+    attempts,
   };
 }
 

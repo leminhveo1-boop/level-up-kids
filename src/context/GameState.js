@@ -35,7 +35,7 @@ import * as weekly10System from "@/lib/game/weekly10";
 import {
   dispatchWeekly10Action,
   dispatchParentTasksSync,
-  dispatchDailyReset,
+  runDailyResetWithBoundedRetry,
   mergeCommittedWeekly10State,
   mergeCommittedTasksPatch,
   mergeRealtimeRemoteState,
@@ -333,26 +333,23 @@ export function GameProvider({ children }) {
     return () => clearInterval(interval);
   }, [state?.isTimerActive, state?.timerEndTime]);
 
-  // ---------------- Automatic daily reset (P0-01 C5 + P1-03: unified Asia/Ho_Chi_Minh + server RPC) ----------------
+  // ---------------- Automatic daily reset (P0-01 + P0-02 C7: server-authoritative + bounded CAS retry) ----------------
   useEffect(() => {
     if (!isLoaded || !state || !activeChildId) return;
     if (loadedChildRef.current !== activeChildId) return;
     const todayStr = weekly10System.vnDateKey(new Date());
     if (state.lastResetDate && state.lastResetDate !== todayStr) {
-      const resetState = {
-        ...economy.resetDailyTasks(state, Math.random, state.lastResetDate, new Date()),
-        lastResetDate: todayStr,
-      };
       if (isCloudChild && supabase && activeChildId !== DEMO_CHILD_ID) {
         const reqChildId = activeChildId;
         const reqGen = sessionGenRef.current;
-        dispatchDailyReset({
+        runDailyResetWithBoundedRetry({
           supabase,
           isCloudChild: true,
           childId: reqChildId,
-          prevState: state,
-          resetState,
-          eventId: `daily_reset_${todayStr}`,
+          initialState: state,
+          todayStr,
+          computeResetState: (st) => economy.resetDailyTasks(st, Math.random, st.lastResetDate, new Date()),
+          maxRetries: 2,
         }).then((res) => {
           if (activeChildIdRef.current !== reqChildId || sessionGenRef.current !== reqGen) return;
           const patch = res.result?.success ? res.committedPatch : res.syncedFromServer ? res.conflictPatch : null;
@@ -374,7 +371,7 @@ export function GameProvider({ children }) {
       setState((prev) => (prev ? { ...prev, lastResetDate: todayStr } : prev));
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isLoaded, state?.lastResetDate, activeChildId, isCloudChild, supabase]);
+  }, [isLoaded, state?.lastResetDate, state?.tasksRevision, activeChildId, isCloudChild, supabase]);
 
   // ---------------- Helpers ----------------
   /** Field setter that supports both value and functional updater. */
