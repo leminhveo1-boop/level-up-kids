@@ -238,9 +238,117 @@ as $$
   end;
 $$;
 
--- P1-03 Helper: on direct client UPDATE, preserve parent-defined task catalog/config
--- (cannot add/remove tasks or edit enabled/schedule/timeBlock/title/reward/category)
--- and stamp `completedDate` authoritatively using server VN date.
+-- P0-01 (C6) Helper: Server-authoritative timetable task generator from DB `state.timetable` (Asia/Ho_Chi_Minh)
+-- Mirrors src/lib/game/timetable.js `generateTimetableTasks(timetable, now)` so Daily Reset NEVER trusts client timetable tasks.
+create or replace function public.w10_generate_timetable_tasks(p_timetable jsonb, p_now timestamptz)
+returns jsonb
+language plpgsql
+immutable
+as $$
+declare
+  v_tasks jsonb := '[]'::jsonb;
+  v_subjects jsonb;
+  v_week jsonb;
+  v_today_key text := public.vn_weekday_key(p_now);
+  v_tomorrow_key text := public.vn_weekday_key(p_now + interval '1 day');
+  v_stamp text := public.vn_date_key(p_now);
+  v_defaults jsonb;
+  v_exp int;
+  v_points int;
+  v_energy int;
+  v_hw_names text[] := array[]::text[];
+  v_hw_ids jsonb := '[]'::jsonb;
+  v_prep_names text[] := array[]::text[];
+  v_prep_ids jsonb := '[]'::jsonb;
+  v_sid text;
+  v_subj jsonb;
+begin
+  if p_timetable is null or jsonb_typeof(p_timetable) <> 'object' then
+    return '[]'::jsonb;
+  end if;
+  if coalesce((p_timetable ->> 'enabled')::boolean, false) = false then
+    return '[]'::jsonb;
+  end if;
+
+  v_subjects := coalesce(p_timetable -> 'subjects', '{}'::jsonb);
+  v_week := coalesce(p_timetable -> 'week', '{}'::jsonb);
+  v_defaults := coalesce(p_timetable -> 'taskDefaults', '{}'::jsonb);
+  v_exp := greatest(0, coalesce((v_defaults ->> 'exp')::int, 15));
+  v_points := greatest(0, coalesce((v_defaults ->> 'points')::int, 15));
+  v_energy := greatest(0, coalesce((v_defaults ->> 'energy')::int, 15));
+
+  -- Today's homework subjects
+  if jsonb_typeof(v_week -> v_today_key) = 'array' then
+    for v_sid in select value from jsonb_array_elements_text(v_week -> v_today_key) loop
+      v_subj := v_subjects -> v_sid;
+      if v_subj is not null and jsonb_typeof(v_subj) = 'object' and coalesce((v_subj ->> 'hasHomework')::boolean, true) then
+        v_hw_names := array_append(v_hw_names, coalesce(v_subj ->> 'name', v_sid));
+        v_hw_ids := v_hw_ids || jsonb_build_array(to_jsonb(v_sid));
+      end if;
+    end loop;
+  end if;
+
+  if array_length(v_hw_names, 1) > 0 then
+    v_tasks := v_tasks || jsonb_build_array(jsonb_build_object(
+      'id', 'tt_homework_' || v_stamp,
+      'title', '📚 Làm bài tập về nhà: ' || array_to_string(v_hw_names, ', '),
+      'exp', v_exp,
+      'points', v_points,
+      'energy', v_energy,
+      'category', 'intellect',
+      'completed', false,
+      'completedDate', '',
+      'statKey', 'intellect',
+      'statVal', 2,
+      'custom', true,
+      'isMandatory', false,
+      'verifyType', 'parent',
+      'source', 'timetable',
+      'kind', 'homework',
+      'subjectIds', v_hw_ids,
+      'missStreak', -1
+    ));
+  end if;
+
+  -- Tomorrow's prep subjects
+  if jsonb_typeof(v_week -> v_tomorrow_key) = 'array' then
+    for v_sid in select value from jsonb_array_elements_text(v_week -> v_tomorrow_key) loop
+      v_subj := v_subjects -> v_sid;
+      if v_subj is not null and jsonb_typeof(v_subj) = 'object' and coalesce((v_subj ->> 'needsPrep')::boolean, true) then
+        v_prep_names := array_append(v_prep_names, coalesce(v_subj ->> 'name', v_sid));
+        v_prep_ids := v_prep_ids || jsonb_build_array(to_jsonb(v_sid));
+      end if;
+    end loop;
+  end if;
+
+  if array_length(v_prep_names, 1) > 0 then
+    v_tasks := v_tasks || jsonb_build_array(jsonb_build_object(
+      'id', 'tt_prep_' || v_stamp,
+      'title', '🎒 Soạn sách vở + xem bài mai: ' || array_to_string(v_prep_names, ', '),
+      'exp', v_exp,
+      'points', v_points,
+      'energy', v_energy,
+      'category', 'intellect',
+      'completed', false,
+      'completedDate', '',
+      'statKey', 'intellect',
+      'statVal', 2,
+      'custom', true,
+      'isMandatory', false,
+      'verifyType', 'trust',
+      'source', 'timetable',
+      'kind', 'prep',
+      'subjectIds', v_prep_ids,
+      'missStreak', -1
+    ));
+  end if;
+
+  return v_tasks;
+end;
+$$;
+
+-- P1-03 + P0-01 (C6) Helper: on direct client UPDATE, preserve parent-defined task catalog/config
+-- AND server-owned `habitStreak` (cannot forge habitStreak=13 to delete parent tasks at daily reset).
 create or replace function public.w10_sanitize_kid_tasks(p_old_tasks jsonb, p_new_tasks jsonb, p_today text)
 returns jsonb
 language plpgsql
@@ -258,7 +366,7 @@ declare
   v_runtime_keys text[] := array[
     'approval', 'pendingPoints', 'earnedPoints', 'earnedCoinReward', 'earnedEnergy',
     'wasApprovedToday', 'completedAt', 'wasRejected', 'rejectReason', 'focusEarnedToday',
-    'missStreak', 'habitStreak', 'deferCount', 'deferredTo', 'deferSlot', 'helpRequested', 'dropReason'
+    'missStreak', 'deferCount', 'deferredTo', 'deferSlot', 'helpRequested', 'dropReason'
   ];
 begin
   if p_old_tasks is null or jsonb_typeof(p_old_tasks) <> 'array' then
@@ -409,6 +517,11 @@ set search_path = public
 as $$
 declare
   v_today text := public.vn_date_key(now());
+  v_old_reset_date text;
+  v_new_reset_date text;
+  v_old_tasks_rev int;
+  v_new_tasks_rev int;
+  v_is_stale_autosave boolean := false;
 begin
   -- Authorized server RPC transaction or service-role maintenance bypasses
   if current_setting('app.weekly10_rpc', true) = '1' then
@@ -435,6 +548,23 @@ begin
   end if;
 
   if tg_op = 'UPDATE' then
+    -- Detect stale autosave from a previous calendar day or older tasksRevision (P0-02 C6):
+    -- prevents yesterday's completed tasks in a delayed autosave from being stamped as today's completions!
+    v_old_reset_date := coalesce(old.state ->> 'lastResetDate', '');
+    v_new_reset_date := coalesce(new.state ->> 'lastResetDate', '');
+    v_old_tasks_rev := coalesce((old.state ->> 'tasksRevision')::int, 0);
+    v_new_tasks_rev := case
+      when new.state ? 'tasksRevision' and jsonb_typeof(new.state -> 'tasksRevision') = 'number'
+        then floor((new.state ->> 'tasksRevision')::numeric)::int
+      else v_old_tasks_rev
+    end;
+
+    if (v_old_reset_date <> '' and v_new_reset_date <> '' and v_new_reset_date < v_old_reset_date)
+       or (v_old_reset_date <> '' and v_new_reset_date = '' and v_old_reset_date = v_today)
+       or (v_new_tasks_rev < v_old_tasks_rev) then
+      v_is_stale_autosave := true;
+    end if;
+
     -- 1. weekly10 completely immutable via direct PostgREST upsert/update
     if old.state ? 'weekly10' then
       new.state := jsonb_set(coalesce(new.state, '{}'::jsonb), '{weekly10}', old.state -> 'weekly10', true);
@@ -442,7 +572,7 @@ begin
       new.state := jsonb_set(coalesce(new.state, '{}'::jsonb), '{weekly10}', public.default_weekly10_jsonb(now()), true);
     end if;
 
-    -- 2. P0-02 (C5): Protect ALL server/parent-owned planning config fields from stale kid autosave
+    -- 2. P0-02 (C5/C6): Protect ALL server/parent-owned planning config fields from stale kid autosave
     new.state := jsonb_set(new.state, '{tasksRevision}', coalesce(old.state -> 'tasksRevision', '0'::jsonb), true);
     new.state := jsonb_set(new.state, '{processedTaskEventIds}', coalesce(old.state -> 'processedTaskEventIds', '[]'::jsonb), true);
     if old.state ? 'timetable' then
@@ -451,19 +581,26 @@ begin
     if old.state ? 'journey' then
       new.state := jsonb_set(new.state, '{journey}', coalesce(old.state -> 'journey', 'null'::jsonb), true);
     end if;
-    if old.state ? 'lastResetDate' and coalesce(old.state ->> 'lastResetDate', '') <> '' then
+    if old.state ? 'parentConfig' then
+      new.state := jsonb_set(new.state, '{parentConfig}', coalesce(old.state -> 'parentConfig', '{}'::jsonb), true);
+    end if;
+    if v_old_reset_date <> '' then
       new.state := jsonb_set(new.state, '{lastResetDate}', old.state -> 'lastResetDate', true);
     end if;
 
-    -- 3. P1-03: Parent-configured tasks structure is immutable via direct client UPDATE;
-    --    only runtime completion/rescue flags may update, with server-stamped completedDate.
+    -- 3. P1-03 + P0-02 (C6): If stale autosave from previous day/revision, keep old tasks untouched;
+    --    otherwise preserve parent-configured task structure + server-owned habitStreak + VN completedDate.
     if old.state ? 'tasks' and jsonb_typeof(old.state -> 'tasks') = 'array' then
-      new.state := jsonb_set(
-        new.state,
-        '{tasks}',
-        public.w10_sanitize_kid_tasks(old.state -> 'tasks', new.state -> 'tasks', v_today),
-        true
-      );
+      if v_is_stale_autosave then
+        new.state := jsonb_set(new.state, '{tasks}', old.state -> 'tasks', true);
+      else
+        new.state := jsonb_set(
+          new.state,
+          '{tasks}',
+          public.w10_sanitize_kid_tasks(old.state -> 'tasks', new.state -> 'tasks', v_today),
+          true
+        );
+      end if;
     elsif new.state ? 'tasks' then
       new.state := jsonb_set(new.state, '{tasks}', public.w10_reset_inserted_tasks(new.state -> 'tasks'), true);
     end if;
@@ -569,6 +706,14 @@ declare
   v_log_entry text;
   v_rule_last_ms bigint;
   v_remaining_pending jsonb;
+  v_old_journey jsonb;
+  v_new_journey jsonb;
+  v_old_j_id text;
+  v_old_j_week int;
+  v_new_j_week int;
+  v_next_habit_streak int;
+  v_tt_generated jsonb;
+  v_journey_added int := 0;
 begin
   -- 1. Authentication & ownership
   if auth.uid() is null then
@@ -729,11 +874,13 @@ begin
   end if;
 
   -- ============================================================
-  -- P0-01 (C5): Server-Validated Daily Reset Transition (no PIN required)
-  -- Runs at most ONCE per VN calendar day (lastResetDate <> v_today).
-  -- Allows timetable regeneration, habit graduation (>=14 days) / dropped task removal,
-  -- and active journey stage progression while protecting parent-defined routine tasks
-  -- from unauthorized deletion and forcing all next-day tasks to completed=false.
+  -- P0-01 + P0-02 (C6): Server-Authoritative Daily Reset Transition (no PIN required)
+  -- - Enforces CAS on `tasksRevision` (CONFLICT_STALE_TASKS_REVISION).
+  -- - Runs at most ONCE per VN calendar day (lastResetDate <> v_today).
+  -- - Server computes habitStreak from server-owned DB values (never client-forged),
+  --   never deletes parent tasks due to client dropReason, generates timetable tasks
+  --   directly from DB `state.timetable` (`w10_generate_timetable_tasks`), validates
+  --   journey stage transitions against DB `state.journey`, and NEVER writes `parentConfig`.
   -- ============================================================
   if p_action = 'apply_daily_reset' then
     v_cur_tasks_rev := coalesce((v_state ->> 'tasksRevision')::int, 0);
@@ -745,8 +892,7 @@ begin
         'noop', true,
         'lastResetDate', v_today,
         'tasks', coalesce(v_state -> 'tasks', '[]'::jsonb),
-        'tasksRevision', v_cur_tasks_rev,
-        'weekly10', coalesce(v_state -> 'weekly10', public.default_weekly10_jsonb(v_now))
+        'tasksRevision', v_cur_tasks_rev
       );
     end if;
 
@@ -759,47 +905,49 @@ begin
       );
     end if;
 
-    if not (p_payload ? 'tasks') or jsonb_typeof(p_payload -> 'tasks') <> 'array' then
-      return jsonb_build_object('ok', false, 'error', 'INVALID_TASKS_PAYLOAD');
+    -- P0-02 (C6): Mandatory CAS on tasksRevision for Daily Reset
+    if v_cur_tasks_rev <> coalesce(p_expected_revision, -1) then
+      return jsonb_build_object(
+        'ok', false,
+        'error', 'CONFLICT_STALE_TASKS_REVISION',
+        'current_tasks_revision', v_cur_tasks_rev,
+        'current_tasks', coalesce(v_state -> 'tasks', '[]'::jsonb),
+        'current_timetable', v_state -> 'timetable',
+        'current_journey', v_state -> 'journey'
+      );
     end if;
 
     v_sanitized_tasks := '[]'::jsonb;
     v_seen_ids := array[]::text[];
+    v_old_journey := case when v_state -> 'journey' is null or v_state -> 'journey' = 'null'::jsonb then null else v_state -> 'journey' end;
+    v_old_j_id := coalesce(v_old_journey ->> 'id', '');
+    v_old_j_week := coalesce((v_old_journey ->> 'week')::int, 1);
 
-    -- 1. Validate & keep all non-graduated, non-dropped parent routine tasks from DB old state
+    -- 1. Server-authoritative rollover of parent routine tasks from DB old state
     for v_old_task in select value from jsonb_array_elements(coalesce(v_state -> 'tasks', '[]'::jsonb)) loop
       if jsonb_typeof(v_old_task) <> 'object' then
         continue;
       end if;
-      -- Old timetable tasks and active journey tasks are replaced cleanly in step 2
+      -- Old timetable tasks are regenerated authoritatively from DB `state.timetable` in step 2
       if coalesce(v_old_task ->> 'source', '') = 'timetable' then
         continue;
       end if;
-      if v_old_task ? 'journeyId' and coalesce(v_old_task ->> 'journeyId', '') <> ''
-         and v_state -> 'journey' is not null and v_state -> 'journey' <> 'null'::jsonb then
+      -- Active journey tasks are validated & replaced in step 3
+      if v_old_j_id <> '' and coalesce(v_old_task ->> 'journeyId', '') = v_old_j_id then
         continue;
       end if;
 
       v_rid := coalesce(v_old_task ->> 'id', '');
-      select elem into v_task
-      from jsonb_array_elements(p_payload -> 'tasks') elem
-      where jsonb_typeof(elem) = 'object' and elem ->> 'id' = v_rid
-      limit 1;
+      v_next_habit_streak := case
+        when coalesce((v_old_task ->> 'completed')::boolean, false) then coalesce((v_old_task ->> 'habitStreak')::int, 0) + 1
+        else 0
+      end;
 
-      -- Allow task removal ONLY if legitimately dropped OR reached habit graduation (>= 14 days)
-      if v_task is null then
-        if length(coalesce(v_old_task ->> 'dropReason', '')) > 0
-           or (
-             coalesce((v_old_task ->> 'habitStreak')::int, 0)
-             + (case when coalesce((v_old_task ->> 'completed')::boolean, false) then 1 else 0 end)
-           ) >= 14 then
-          continue;
-        end if;
-        -- Otherwise force-keep parent's routine task with clean next-day flags
-        v_task := v_old_task;
+      -- Graduation ONLY when server-owned habitStreak reaches >= 14 (never allow dropReason to permanently delete parent tasks!)
+      if v_next_habit_streak >= 14 then
+        continue;
       end if;
 
-      -- Merge ONLY safe daily-rollover habit/miss counters onto authoritative parent task config
       v_old_task := (v_old_task - 'approval' - 'wasApprovedToday' - 'deferredTo' - 'deferSlot' - 'helpRequested' - 'dropReason')
         || jsonb_build_object(
           'completed', false,
@@ -811,59 +959,90 @@ begin
           'wasRejected', false,
           'rejectReason', null,
           'focusEarnedToday', false,
-          'habitStreak', case
-            when coalesce((v_old_task ->> 'completed')::boolean, false) then coalesce((v_old_task ->> 'habitStreak')::int, 0) + 1
-            else 0
-          end,
-          'missStreak', coalesce((v_task ->> 'missStreak')::int, coalesce((v_old_task ->> 'missStreak')::int, 0))
+          'habitStreak', v_next_habit_streak,
+          'missStreak', case
+            when coalesce((v_old_task ->> 'completed')::boolean, false) then 0
+            when coalesce(v_old_task ->> 'deferredTo', '') <> '' or coalesce((v_old_task ->> 'helpRequested')::boolean, false) or coalesce(v_old_task ->> 'dropReason', '') <> ''
+              then coalesce((v_old_task ->> 'missStreak')::int, 0)
+            else coalesce((v_old_task ->> 'missStreak')::int, 0) + 1
+          end
         );
       v_seen_ids := array_append(v_seen_ids, v_rid);
       v_sanitized_tasks := v_sanitized_tasks || jsonb_build_array(v_old_task);
     end loop;
 
-    -- 2. Accept newly generated next-day timetable tasks (if timetable exists) and journey stage tasks (if journey active)
-    for v_task in select value from jsonb_array_elements(p_payload -> 'tasks') loop
-      if jsonb_typeof(v_task) <> 'object' then
-        continue;
-      end if;
+    -- 2. Server-authoritatively generate next-day timetable tasks directly from DB `state.timetable` (never trusts client timetable tasks!)
+    v_tt_generated := public.w10_generate_timetable_tasks(v_state -> 'timetable', v_now);
+    for v_task in select value from jsonb_array_elements(v_tt_generated) loop
       v_rid := coalesce(v_task ->> 'id', '');
-      if v_rid = '' or (v_rid = any(v_seen_ids)) then
-        continue;
-      end if;
-
-      if (coalesce(v_task ->> 'source', '') = 'timetable' and v_state -> 'timetable' is not null and v_state -> 'timetable' <> 'null'::jsonb)
-         or (v_task ? 'journeyId' and coalesce(v_task ->> 'journeyId', '') <> '' and v_state -> 'journey' is not null and v_state -> 'journey' <> 'null'::jsonb) then
+      if v_rid <> '' and not (v_rid = any(v_seen_ids)) then
         v_seen_ids := array_append(v_seen_ids, v_rid);
-        v_sanitized_tasks := v_sanitized_tasks || jsonb_build_array(
-          v_task || jsonb_build_object('completed', false, 'completedDate', '')
-        );
+        v_sanitized_tasks := v_sanitized_tasks || jsonb_build_array(v_task);
       end if;
     end loop;
+
+    -- 3. Validate active journey progression against authoritative DB `state.journey`
+    if v_old_j_id <> '' then
+      v_new_journey := v_old_journey;
+      if p_payload ? 'journey' then
+        if p_payload -> 'journey' is null or p_payload -> 'journey' = 'null'::jsonb then
+          -- Only allow finishing the active journey when already on week >= 3
+          if v_old_j_week >= 3 then
+            v_new_journey := null;
+          end if;
+        elsif jsonb_typeof(p_payload -> 'journey') = 'object'
+              and coalesce(p_payload -> 'journey' ->> 'id', '') = v_old_j_id then
+          v_new_j_week := coalesce((p_payload -> 'journey' ->> 'week')::int, v_old_j_week);
+          if v_new_j_week >= v_old_j_week and v_new_j_week <= least(3, v_old_j_week + 1) then
+            v_new_journey := v_old_journey || jsonb_build_object(
+              'week', v_new_j_week,
+              'daysCompleted', greatest(coalesce((v_old_journey ->> 'daysCompleted')::int, 0), coalesce((p_payload -> 'journey' ->> 'daysCompleted')::int, 0))
+            );
+          end if;
+        end if;
+      end if;
+
+      v_state := jsonb_set(v_state, '{journey}', coalesce(v_new_journey, 'null'::jsonb), true);
+
+      -- Keep/advance stage tasks ONLY matching the authoritative active journeyId (capped to 5, forced uncompleted)
+      if v_new_journey is not null and p_payload ? 'tasks' and jsonb_typeof(p_payload -> 'tasks') = 'array' then
+        for v_task in select value from jsonb_array_elements(p_payload -> 'tasks') loop
+          exit when v_journey_added >= 5;
+          if jsonb_typeof(v_task) = 'object'
+             and coalesce(v_task ->> 'journeyId', '') = v_old_j_id
+             and coalesce(v_task ->> 'source', '') <> 'timetable' then
+            v_rid := coalesce(v_task ->> 'id', '');
+            if v_rid <> '' and not (v_rid = any(v_seen_ids)) then
+              v_seen_ids := array_append(v_seen_ids, v_rid);
+              v_journey_added := v_journey_added + 1;
+              v_sanitized_tasks := v_sanitized_tasks || jsonb_build_array(
+                v_task || jsonb_build_object('completed', false, 'completedDate', '')
+              );
+            end if;
+          end if;
+        end loop;
+      end if;
+    end if;
 
     v_state := jsonb_set(v_state, '{tasks}', v_sanitized_tasks, true);
     v_state := jsonb_set(v_state, '{lastResetDate}', to_jsonb(v_today), true);
     v_state := jsonb_set(v_state, '{tasksRevision}', to_jsonb(v_cur_tasks_rev + 1), true);
     v_state := jsonb_set(v_state, '{processedTaskEventIds}', public.w10_append_event(v_task_event_ids, p_event_id), true);
 
-    -- Apply safe daily rollover fields produced by economy.resetDailyTasks
-    if p_payload ? 'streak' then v_state := jsonb_set(v_state, '{streak}', p_payload -> 'streak', true); end if;
-    if p_payload ? 'streakFreezes' then v_state := jsonb_set(v_state, '{streakFreezes}', p_payload -> 'streakFreezes', true); end if;
+    -- Apply ONLY non-privileged runtime daily rollover fields (NEVER writes parentConfig or weekly10!)
+    if p_payload ? 'streak' and jsonb_typeof(p_payload -> 'streak') = 'number' then v_state := jsonb_set(v_state, '{streak}', p_payload -> 'streak', true); end if;
+    if p_payload ? 'streakFreezes' and jsonb_typeof(p_payload -> 'streakFreezes') = 'number' then v_state := jsonb_set(v_state, '{streakFreezes}', p_payload -> 'streakFreezes', true); end if;
     if p_payload ? 'lastFreezeUsed' then v_state := jsonb_set(v_state, '{lastFreezeUsed}', p_payload -> 'lastFreezeUsed', true); end if;
     if p_payload ? 'history' and jsonb_typeof(p_payload -> 'history') = 'array' then v_state := jsonb_set(v_state, '{history}', p_payload -> 'history', true); end if;
     if p_payload ? 'graduatedHabits' and jsonb_typeof(p_payload -> 'graduatedHabits') = 'array' then v_state := jsonb_set(v_state, '{graduatedHabits}', p_payload -> 'graduatedHabits', true); end if;
     if p_payload ? 'lastGraduation' then v_state := jsonb_set(v_state, '{lastGraduation}', coalesce(p_payload -> 'lastGraduation', 'null'::jsonb), true); end if;
-    if p_payload ? 'journey' and v_state -> 'journey' is not null and v_state -> 'journey' <> 'null'::jsonb then
-      v_state := jsonb_set(v_state, '{journey}', coalesce(p_payload -> 'journey', 'null'::jsonb), true);
-    end if;
     if p_payload ? 'journeysCompleted' and jsonb_typeof(p_payload -> 'journeysCompleted') = 'array' then v_state := jsonb_set(v_state, '{journeysCompleted}', p_payload -> 'journeysCompleted', true); end if;
     if p_payload ? 'lastJourneyCompleted' then v_state := jsonb_set(v_state, '{lastJourneyCompleted}', coalesce(p_payload -> 'lastJourneyCompleted', 'null'::jsonb), true); end if;
     if p_payload ? 'allowance' and jsonb_typeof(p_payload -> 'allowance') = 'object' then v_state := jsonb_set(v_state, '{allowance}', p_payload -> 'allowance', true); end if;
-    if p_payload ? 'energy' then v_state := jsonb_set(v_state, '{energy}', p_payload -> 'energy', true); end if;
-    if p_payload ? 'rewards' and jsonb_typeof(p_payload -> 'rewards') = 'array' then v_state := jsonb_set(v_state, '{rewards}', p_payload -> 'rewards', true); end if;
+    if p_payload ? 'energy' and jsonb_typeof(p_payload -> 'energy') = 'number' then v_state := jsonb_set(v_state, '{energy}', p_payload -> 'energy', true); end if;
     if p_payload ? 'pets' and jsonb_typeof(p_payload -> 'pets') = 'array' then v_state := jsonb_set(v_state, '{pets}', p_payload -> 'pets', true); end if;
-    if p_payload ? 'bossHp' then v_state := jsonb_set(v_state, '{bossHp}', p_payload -> 'bossHp', true); end if;
-    if p_payload ? 'bossDefeated' then v_state := jsonb_set(v_state, '{bossDefeated}', p_payload -> 'bossDefeated', true); end if;
-    if p_payload ? 'parentConfig' and jsonb_typeof(p_payload -> 'parentConfig') = 'object' then v_state := jsonb_set(v_state, '{parentConfig}', p_payload -> 'parentConfig', true); end if;
+    if p_payload ? 'bossHp' and jsonb_typeof(p_payload -> 'bossHp') = 'number' then v_state := jsonb_set(v_state, '{bossHp}', p_payload -> 'bossHp', true); end if;
+    if p_payload ? 'bossDefeated' and jsonb_typeof(p_payload -> 'bossDefeated') = 'boolean' then v_state := jsonb_set(v_state, '{bossDefeated}', p_payload -> 'bossDefeated', true); end if;
 
     v_state := v_state || jsonb_build_object(
       'approvalNudges', '[]'::jsonb,
@@ -883,8 +1062,18 @@ begin
       'tasks', v_sanitized_tasks,
       'tasksRevision', v_cur_tasks_rev + 1,
       'journey', coalesce(v_state -> 'journey', 'null'::jsonb),
+      'streak', v_state -> 'streak',
+      'streakFreezes', v_state -> 'streakFreezes',
+      'history', coalesce(v_state -> 'history', '[]'::jsonb),
       'graduatedHabits', coalesce(v_state -> 'graduatedHabits', '[]'::jsonb),
-      'weekly10', coalesce(v_state -> 'weekly10', public.default_weekly10_jsonb(v_now))
+      'lastGraduation', coalesce(v_state -> 'lastGraduation', 'null'::jsonb),
+      'journeysCompleted', coalesce(v_state -> 'journeysCompleted', '[]'::jsonb),
+      'lastJourneyCompleted', coalesce(v_state -> 'lastJourneyCompleted', 'null'::jsonb),
+      'allowance', coalesce(v_state -> 'allowance', '{}'::jsonb),
+      'energy', v_state -> 'energy',
+      'pets', coalesce(v_state -> 'pets', '[]'::jsonb),
+      'bossHp', v_state -> 'bossHp',
+      'bossDefeated', v_state -> 'bossDefeated'
     );
   end if;
 

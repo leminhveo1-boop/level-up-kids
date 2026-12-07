@@ -40,8 +40,9 @@ export function mergeCommittedWeekly10State(
 }
 
 /**
- * P0-02 (C5): Pure guard khi merge committedPatch / conflictPatch của cấu hình kế hoạch (tasks/timetable/journey).
- * Từ chối nếu hồ sơ trẻ/generation đã đổi HOẶC patch mang `tasksRevision` cũ hơn state hiện tại.
+ * P0-02 (C5/C6): Pure guard khi merge committedPatch / conflictPatch của cấu hình kế hoạch / Daily Reset.
+ * - Từ chối nếu hồ sơ trẻ/generation đã đổi HOẶC patch mang `tasksRevision` cũ hơn state hiện tại.
+ * - KHÔNG BAO GIỜ ghi đè `weekly10` (bảo toàn mọi thay đổi weekly10 xảy ra song song lúc RPC đang pending).
  */
 export function mergeCommittedTasksPatch(
   currentState,
@@ -53,12 +54,13 @@ export function mergeCommittedTasksPatch(
   const curTasksRev = Number.isInteger(currentState.tasksRevision) ? currentState.tasksRevision : 0;
   const nextTasksRev = Number.isInteger(patch.tasksRevision) ? patch.tasksRevision : -1;
   if (nextTasksRev < curTasksRev) return currentState;
-  return { ...currentState, ...patch };
+  const { weekly10: _neverOverwriteWeekly10, ...safePatch } = patch;
+  return { ...currentState, ...safePatch };
 }
 
 /**
- * P0-01 (C5): Gửi daily reset (timetable mới, habit graduation >=14 ngày, chuyển giai đoạn lộ trình)
- * lên server RPC `apply_daily_reset` (không cần PIN, tối đa 1 lần/ngày VN).
+ * P0-01 + P0-02 (C6): Gửi daily reset lên server RPC `apply_daily_reset` (không cần PIN, có CAS `tasksRevision`).
+ * CHỈ trả các field Daily Reset đã được server xác nhận — KHÔNG spread `...resetState`, KHÔNG đụng `weekly10` hay `parentConfig`!
  */
 export async function dispatchDailyReset({
   supabase,
@@ -73,9 +75,33 @@ export async function dispatchDailyReset({
   }
 
   const curTasksRev = Number.isInteger(prevState.tasksRevision) ? prevState.tasksRevision : 0;
+  const buildLocalDailyFields = (s, rev) => ({
+    lastResetDate: s.lastResetDate,
+    tasks: s.tasks,
+    tasksRevision: rev,
+    journey: s.journey,
+    streak: s.streak,
+    streakFreezes: s.streakFreezes,
+    lastFreezeUsed: s.lastFreezeUsed,
+    history: s.history,
+    graduatedHabits: s.graduatedHabits,
+    lastGraduation: s.lastGraduation,
+    journeysCompleted: s.journeysCompleted,
+    lastJourneyCompleted: s.lastJourneyCompleted,
+    allowance: s.allowance,
+    energy: s.energy,
+    pets: s.pets,
+    bossHp: s.bossHp,
+    bossDefeated: s.bossDefeated,
+    approvalNudges: [],
+    screenMinutesUsedToday: 0,
+    remindersToday: 0,
+    todayReview: null,
+  });
+
   if (!isCloudChild || !supabase) {
     return {
-      committedPatch: { ...resetState, tasksRevision: curTasksRev + 1 },
+      committedPatch: buildLocalDailyFields(resetState, curTasksRev + 1),
       result: { success: true, tasksRevision: curTasksRev + 1 },
     };
   }
@@ -93,11 +119,9 @@ export async function dispatchDailyReset({
     lastJourneyCompleted: resetState.lastJourneyCompleted,
     allowance: resetState.allowance,
     energy: resetState.energy,
-    rewards: resetState.rewards,
     pets: resetState.pets,
     bossHp: resetState.bossHp,
     bossDefeated: resetState.bossDefeated,
-    parentConfig: resetState.parentConfig,
   };
 
   const { data, error } = await supabase.rpc("weekly10_dispatch", {
@@ -113,7 +137,23 @@ export async function dispatchDailyReset({
     return { result: { success: false, error: "RPC_TRANSPORT_ERROR", message: error.message } };
   }
   if (!data?.ok) {
-    return { result: { success: false, error: data?.error || "RPC_REJECTED" } };
+    const hasConflictSnapshot = Array.isArray(data?.current_tasks) && Number.isInteger(data?.current_tasks_revision);
+    return {
+      syncedFromServer: hasConflictSnapshot,
+      conflictPatch: hasConflictSnapshot
+        ? {
+            tasks: data.current_tasks,
+            tasksRevision: data.current_tasks_revision,
+            ...(data.current_timetable !== undefined ? { timetable: data.current_timetable } : {}),
+            ...(data.current_journey !== undefined ? { journey: data.current_journey } : {}),
+          }
+        : null,
+      result: {
+        success: false,
+        error: data?.error || "RPC_REJECTED",
+        currentTasksRevision: data?.current_tasks_revision,
+      },
+    };
   }
 
   const nextTasksRev = Number.isInteger(data.tasksRevision) ? data.tasksRevision : curTasksRev;
@@ -128,12 +168,29 @@ export async function dispatchDailyReset({
     };
   }
 
+  // Chỉ merge đúng các field Daily Reset ĐÃ ĐƯỢC SERVER XÁC NHẬN (không bao giờ spread resetState hay ghi đè weekly10)
   return {
     committedPatch: {
-      ...resetState,
-      lastResetDate: data.lastResetDate || resetState.lastResetDate,
-      tasks: Array.isArray(data.tasks) ? data.tasks : resetState.tasks,
+      lastResetDate: data.lastResetDate,
+      tasks: Array.isArray(data.tasks) ? data.tasks : prevState.tasks,
       tasksRevision: nextTasksRev,
+      ...(data.journey !== undefined ? { journey: data.journey } : {}),
+      ...(data.streak !== undefined ? { streak: data.streak } : {}),
+      ...(data.streakFreezes !== undefined ? { streakFreezes: data.streakFreezes } : {}),
+      ...(Array.isArray(data.history) ? { history: data.history } : {}),
+      ...(Array.isArray(data.graduatedHabits) ? { graduatedHabits: data.graduatedHabits } : {}),
+      ...(data.lastGraduation !== undefined ? { lastGraduation: data.lastGraduation } : {}),
+      ...(Array.isArray(data.journeysCompleted) ? { journeysCompleted: data.journeysCompleted } : {}),
+      ...(data.lastJourneyCompleted !== undefined ? { lastJourneyCompleted: data.lastJourneyCompleted } : {}),
+      ...(data.allowance !== undefined ? { allowance: data.allowance } : {}),
+      ...(data.energy !== undefined ? { energy: data.energy } : {}),
+      ...(Array.isArray(data.pets) ? { pets: data.pets } : {}),
+      ...(data.bossHp !== undefined ? { bossHp: data.bossHp } : {}),
+      ...(data.bossDefeated !== undefined ? { bossDefeated: data.bossDefeated } : {}),
+      approvalNudges: [],
+      screenMinutesUsedToday: 0,
+      remindersToday: 0,
+      todayReview: null,
     },
     result: { success: true, committedByServer: true, tasksRevision: nextTasksRev },
   };

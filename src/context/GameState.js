@@ -355,9 +355,10 @@ export function GameProvider({ children }) {
           eventId: `daily_reset_${todayStr}`,
         }).then((res) => {
           if (activeChildIdRef.current !== reqChildId || sessionGenRef.current !== reqGen) return;
-          if (res.result?.success && res.committedPatch) {
+          const patch = res.result?.success ? res.committedPatch : res.syncedFromServer ? res.conflictPatch : null;
+          if (patch) {
             setState((latest) =>
-              mergeCommittedTasksPatch(latest, res.committedPatch, {
+              mergeCommittedTasksPatch(latest, patch, {
                 expectedChildId: reqChildId,
                 currentChildId: activeChildIdRef.current,
                 expectedGen: reqGen,
@@ -1258,18 +1259,33 @@ export function GameProvider({ children }) {
   }, []);
 
   // ---------------- GĐ0 A0.5: Scaffolding — phụ huynh mở lớp năng lực đang chờ ----------------
-  const confirmScaffoldLevelUp = useCallback(() => {
-    let outcome = { success: false };
-    setState((prev) => {
-      if (!prev) return prev;
-      const pending = prev.parentConfig?.scaffoldPendingLevel;
-      if (pending !== 2 && pending !== 3) return prev; // không có gì để mở
-      const nextConfig = confirmScaffoldPromotion(prev.parentConfig, dateKey(new Date()));
-      outcome = { success: true, level: nextConfig.scaffoldLevel };
-      return { ...prev, parentConfig: nextConfig };
-    });
-    return outcome;
-  }, []);
+  const setParentConfig = useCallback(
+    (valueOrFn) =>
+      commitParentTasksMutation((prev) => {
+        const nextConfig = typeof valueOrFn === "function" ? valueOrFn(prev.parentConfig) : valueOrFn;
+        return {
+          nextTasks: prev.tasks || [],
+          extraState: { parentConfig: nextConfig },
+          result: { success: true },
+        };
+      }),
+    [commitParentTasksMutation]
+  );
+
+  const confirmScaffoldLevelUp = useCallback(
+    () =>
+      commitParentTasksMutation((prev) => {
+        const pending = prev.parentConfig?.scaffoldPendingLevel;
+        if (pending !== 2 && pending !== 3) return { abort: true, result: { success: false } };
+        const nextConfig = confirmScaffoldPromotion(prev.parentConfig, dateKey(new Date()));
+        return {
+          nextTasks: prev.tasks || [],
+          extraState: { parentConfig: nextConfig },
+          result: { success: true, level: nextConfig.scaffoldLevel },
+        };
+      }),
+    [commitParentTasksMutation]
+  );
 
   // ---------------- B1.1: nhìn nhận cuối ngày (review emoji 1-tap, không ô text) ----------------
   const submitDailyReview = useCallback((mood) => {
@@ -1630,7 +1646,7 @@ export function GameProvider({ children }) {
         sendGift,
         markReceivedGiftsRead,
         parentConfig: s.parentConfig,
-        setParentConfig: makeFieldSetter("parentConfig"),
+        setParentConfig,
         // GĐ0 A0.5: Scaffolding level điều khiển cơ chế luồng (kid) + đề xuất mở lớp (parent)
         scaffoldLevel: getScaffoldLevel(s),
         scaffoldPendingLevel: s.parentConfig?.scaffoldPendingLevel ?? null,
@@ -1712,6 +1728,7 @@ export function GameProvider({ children }) {
       setActiveCompanion,
       sendGift,
       markReceivedGiftsRead,
+      setParentConfig,
     ]
   );
 

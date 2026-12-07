@@ -231,7 +231,7 @@ export default function SetupWizardPage() {
         } else {
           // Trường hợp tài khoản đã có PIN sẵn (hoặc reload sau partial failure) và bố mẹ nhập đúng PIN đó
           const alreadyValid = await verifyParentPin(pin1);
-          if (!alreadyValid) {
+          if (!alreadyValid?.success) {
             setPinError("Không thể lưu mã PIN (hoặc mã PIN chưa khớp mã đã thiết lập trước đó), thử lại nhé!");
             return;
           }
