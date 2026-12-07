@@ -525,9 +525,10 @@ export function startNewWeekly10Week(state, { actor, nextWeekKey } = {}, now = n
 }
 
 /**
- * Cập nhật cấu hình Quà Tuần & Quy ước (B03, R08).
+ * Cập nhật cấu hình Quà Tuần & Quy ước (B03, P1-01, R08).
  * - Không bao giờ xóa tiến trình `stampCard.filled` khi đổi chế độ thưởng.
- * - Không cho hạ `stampTarget < stampCard.filled`.
+ * - P1-01: Khi `stampCard.filled > 0` (hoặc `readyToClaim`), KHÓA cứng mục tiêu (`target`)
+ *   và nội dung phần quà (`title`, `icon`) cho đến khi hoàn thành và nhận quà.
  */
 export function updateWeekly10Config(state, { actor, patch = {}, deferToNextWeek = false } = {}, now = new Date()) {
   if (!requireParent(actor)) return { state, result: { success: false, error: "UNAUTHORIZED_ACTOR" } };
@@ -539,6 +540,24 @@ export function updateWeekly10Config(state, { actor, patch = {}, deferToNextWeek
     }
     if (patch.stampTarget < w.stampCard.filled) {
       return { state, result: { success: false, error: "TARGET_BELOW_FILLED" } };
+    }
+  }
+
+  // P1-01: Bảo toàn cam kết Thẻ Tích Ô khi con đã tích >= 1 ô
+  const cardLocked = w.stampCard.filled > 0 || w.stampCard.readyToClaim;
+  if (cardLocked) {
+    const nextTitle =
+      patch.stampTitle !== undefined ? String(patch.stampTitle).trim().slice(0, 80) : w.stampCard.title;
+    const nextIcon =
+      patch.stampIcon !== undefined ? String(patch.stampIcon).slice(0, 8) : w.stampCard.icon;
+    const nextTarget = patch.stampTarget !== undefined ? patch.stampTarget : w.stampCard.target;
+
+    if (
+      nextTarget !== w.stampCard.target ||
+      nextTitle !== w.stampCard.title ||
+      nextIcon !== w.stampCard.icon
+    ) {
+      return { state, result: { success: false, error: "STAMP_CARD_LOCKED_IN_PROGRESS" } };
     }
   }
 

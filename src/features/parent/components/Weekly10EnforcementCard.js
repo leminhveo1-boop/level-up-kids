@@ -45,12 +45,30 @@ export default function Weekly10EnforcementCard({ showFlash }) {
   const activeRules = (weekly10.rules || []).filter((r) => r.enabled);
   const currentVal = payoutLabel(weekly10);
 
-  const handleViolation = (rule) => {
-    const r = recordWeekly10Violation(rule.id);
-    if (!r.success) {
-      if (r.error === "WEEK_ALREADY_SETTLED") showFlash("Tuần này đã chốt sổ rồi.");
-      return;
+  const reportRpcError = (r) => {
+    if (!r || r.success) return false;
+    if (r.error === "CONFLICT_STALE_REVISION") {
+      showFlash("Dữ liệu vừa cập nhật từ thiết bị khác — đã tải bản mới nhất, bố mẹ kiểm tra lại nhé.");
+      return true;
     }
+    if (r.error === "UNAUTHORIZED_PARENT_PIN") {
+      showFlash("Phiên mã PIN chưa hợp lệ — bố mẹ vào lại Phòng Bố Mẹ để xác thực PIN nhé.");
+      return true;
+    }
+    if (r.error === "WEEK_ALREADY_SETTLED") {
+      showFlash("Tuần này đã chốt sổ rồi.");
+      return true;
+    }
+    if (r.error === "DAILY_RECOVERY_LIMIT") {
+      showFlash("Hôm nay đã phục hồi đủ 1 phần rồi (giới hạn 1 phần/ngày).");
+      return true;
+    }
+    return false;
+  };
+
+  const handleViolation = async (rule) => {
+    const r = await recordWeekly10Violation(rule.id);
+    if (reportRpcError(r) || !r?.success) return;
     if (r.kind === "familiarized") {
       showFlash(`Đã nhắc lần đầu quy ước mới "${rule.title}" (0 trừ). Từ sau vi phạm sẽ trừ -1 phần.`);
     } else if (r.kind === "at_zero") {
@@ -60,25 +78,24 @@ export default function Weekly10EnforcementCard({ showFlash }) {
     }
   };
 
-  const handleUndo = () => {
-    const r = undoWeekly10Event();
-    if (r.success) showFlash("Đã hoàn tác thao tác nhầm vừa rồi.");
+  const handleUndo = async () => {
+    const r = await undoWeekly10Event();
+    if (!reportRpcError(r) && r?.success) showFlash("Đã hoàn tác thao tác nhầm vừa rồi.");
   };
 
-  const handleApproveRepair = () => {
-    const r = approveWeekly10Repair();
-    if (r.success) showFlash(`Đã xác nhận sửa sai! Quà tuần hồi lên ${r.shares}/10.`);
-    else if (r.error === "DAILY_RECOVERY_LIMIT") showFlash("Hôm nay đã phục hồi đủ 1 phần rồi (giới hạn 1 phần/ngày).");
+  const handleApproveRepair = async () => {
+    const r = await approveWeekly10Repair();
+    if (!reportRpcError(r) && r?.success) showFlash(`Đã xác nhận sửa sai! Quà tuần hồi lên ${r.shares}/10.`);
   };
 
-  const handleRejectRepair = () => {
-    const r = rejectWeekly10Repair();
-    if (r.success) showFlash(`Đã nhắc ${charName} hoàn thiện thêm rồi báo lại.`);
+  const handleRejectRepair = async () => {
+    const r = await rejectWeekly10Repair();
+    if (!reportRpcError(r) && r?.success) showFlash(`Đã nhắc ${charName} hoàn thiện thêm rồi báo lại.`);
   };
 
-  const handleSettle = () => {
-    const r = settleWeekly10();
-    if (!r.success) return;
+  const handleSettle = async () => {
+    const r = await settleWeekly10();
+    if (reportRpcError(r) || !r?.success) return;
     if (r.cardWaitingClaim) {
       showFlash("Đã chốt tuần — Thẻ Tích Ô đang đầy chờ bố mẹ xác nhận trao quà.");
     } else if (r.payout?.mode === "stamp_card") {
@@ -88,14 +105,14 @@ export default function Weekly10EnforcementCard({ showFlash }) {
     }
   };
 
-  const handleClaimCard = () => {
-    const r = claimWeekly10StampCard();
-    if (r.success) showFlash(`Đã xác nhận trao quà "${r.claimedTitle}" và mở thẻ tích ô mới!`);
+  const handleClaimCard = async () => {
+    const r = await claimWeekly10StampCard();
+    if (!reportRpcError(r) && r?.success) showFlash(`Đã xác nhận trao quà "${r.claimedTitle}" và mở thẻ tích ô mới!`);
   };
 
-  const handleNewWeek = () => {
-    const r = startNewWeekly10Week();
-    if (r.success) showFlash(`Đã mở tuần mới 10/10 phần quà cho ${charName}.`);
+  const handleNewWeek = async () => {
+    const r = await startNewWeekly10Week();
+    if (!reportRpcError(r) && r?.success) showFlash(`Đã mở tuần mới 10/10 phần quà cho ${charName}.`);
   };
 
   return (

@@ -25,9 +25,14 @@ const TABS = [
  */
 export default function ParentDashboard() {
   const router = useRouter();
-  const { isLoaded, charName, parentPin, pendingCount, weekly10 } = useGame();
+  const { isLoaded, charName, parentPin, pendingCount, weekly10, setParentSessionPin } = useGame();
   const approvalBadgeCount =
     pendingCount + (weekly10?.pendingRepair ? 1 : 0) + (weekly10?.stampCard?.readyToClaim ? 1 : 0);
+
+  // Xóa PIN trong bộ nhớ ngay khi rời Phòng Bố Mẹ (P0-02)
+  useEffect(() => {
+    return () => setParentSessionPin("");
+  }, [setParentSessionPin]);
   const { isCloudChild, verifyParentPin, resetParentPin } = useAuth();
 
   const [isAuthenticated, setIsAuthenticated] = useState(false);
@@ -69,6 +74,7 @@ export default function ParentDashboard() {
       const result = await verifyParentPin(pinEntry);
       setIsVerifying(false);
       if (result.success) {
+        setParentSessionPin(pinEntry);
         setIsAuthenticated(true);
         setPinError("");
       } else {
@@ -77,6 +83,7 @@ export default function ParentDashboard() {
       return;
     }
     if (pinEntry === parentPin) {
+      setParentSessionPin(pinEntry);
       setIsAuthenticated(true);
       setPinError("");
     } else {
@@ -96,6 +103,7 @@ export default function ParentDashboard() {
     setResetBusy(false);
     if (result.success) {
       // Account password proven + new PIN set — let them straight in.
+      setParentSessionPin(resetNewPin);
       setResetPassword("");
       setResetNewPin("");
       setIsResetting(false);

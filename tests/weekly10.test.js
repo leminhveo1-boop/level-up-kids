@@ -143,17 +143,47 @@ describe("B03 — Stamp Card Lifecycle", () => {
     expect(c2.result.error).toBe("NOT_READY_TO_CLAIM");
   });
 
-  test("Không làm mất tiến trình thẻ khi đổi chế độ hoặc hạ target thấp hơn filled", () => {
-    const s = makeState();
-    s.weekly10.stampCard = { icon: "📚", title: "Truyện mới", filled: 14, target: 20, readyToClaim: false };
+  test("P1-01: Khóa mục tiêu và nội dung phần quà khi filled > 0; vẫn cho tạm chuyển chế độ & mở khóa sau khi nhận quà", () => {
+    let s = makeState();
+    s.weekly10.stampCard = { icon: "📚", title: "Truyện mới", filled: 19, target: 20, readyToClaim: false };
 
-    const bad = updateWeekly10Config(s, { actor: "parent", patch: { stampTarget: 10 } }, MON);
-    expect(bad.result.success).toBe(false);
-    expect(bad.result.error).toBe("TARGET_BELOW_FILLED");
+    // Hạ target < filled → chặn
+    const lower = updateWeekly10Config(s, { actor: "parent", patch: { stampTarget: 10 } }, MON);
+    expect(lower.result.success).toBe(false);
+    expect(lower.result.error).toBe("TARGET_BELOW_FILLED");
 
+    // Tăng target 20 -> 30 khi con đang tích 19/20 → chặn STAMP_CARD_LOCKED_IN_PROGRESS
+    const raise = updateWeekly10Config(s, { actor: "parent", patch: { stampTarget: 30 } }, MON);
+    expect(raise.result.success).toBe(false);
+    expect(raise.result.error).toBe("STAMP_CARD_LOCKED_IN_PROGRESS");
+
+    // Đổi tên quà khi đang tích 19/20 → chặn STAMP_CARD_LOCKED_IN_PROGRESS
+    const rename = updateWeekly10Config(s, { actor: "parent", patch: { stampTitle: "Món khác rẻ hơn" } }, MON);
+    expect(rename.result.success).toBe(false);
+    expect(rename.result.error).toBe("STAMP_CARD_LOCKED_IN_PROGRESS");
+
+    // Tạm chuyển sang chế độ tiền thưởng → cho phép và bảo toàn nguyên trạng 19/20 ô
     const switched = updateWeekly10Config(s, { actor: "parent", patch: { rewardMode: "money", moneyMaxVnd: 50000 } }, MON);
     expect(switched.result.success).toBe(true);
-    expect(switched.state.weekly10.stampCard.filled).toBe(14);
+    expect(switched.state.weekly10.stampCard).toEqual(s.weekly10.stampCard);
+
+    // Hoàn thành thẻ 20/20 và trao quà về 0 ô → mở khóa đổi mục tiêu và tên quà mới
+    let readyState = makeState();
+    readyState.weekly10.stampCard = { icon: "📚", title: "Truyện mới", filled: 20, target: 20, readyToClaim: true };
+    readyState = claimWeekly10StampCard(readyState, { actor: "parent", eventId: "cl_unlock" }, SUN).state;
+    const afterClaim = updateWeekly10Config(
+      readyState,
+      { actor: "parent", patch: { stampTarget: 30, stampTitle: "Bộ Lego mới", stampIcon: "🧱" } },
+      SUN
+    );
+    expect(afterClaim.result.success).toBe(true);
+    expect(afterClaim.state.weekly10.stampCard).toMatchObject({
+      icon: "🧱",
+      title: "Bộ Lego mới",
+      filled: 0,
+      target: 30,
+      readyToClaim: false,
+    });
   });
 });
 

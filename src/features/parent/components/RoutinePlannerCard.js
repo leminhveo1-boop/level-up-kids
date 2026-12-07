@@ -119,34 +119,40 @@ export default function RoutinePlannerCard({ showFlash }) {
   const workload = assessDailyWorkload(enabledDayTasks);
   const activeDayObj = WEEKDAYS.find((d) => d.key === selectedDay) || WEEKDAYS[0];
 
-  const handleRewardMode = (mode) => {
-    const r = updateWeekly10Config({ rewardMode: mode });
-    if (r.success) showFlash("Đã cập nhật loại Quà Tuần 10 phần.");
+  const stampLocked = Boolean(weekly10?.stampCard?.filled > 0 || weekly10?.stampCard?.readyToClaim);
+
+  const handleRewardMode = async (mode) => {
+    const r = await updateWeekly10Config({ rewardMode: mode });
+    if (r?.success) showFlash("Đã cập nhật loại Quà Tuần 10 phần.");
+    else if (r?.error === "CONFLICT_STALE_REVISION") showFlash("Dữ liệu vừa thay đổi trên thiết bị khác — đã tải bản mới nhất.");
   };
 
-  const handleStampPreset = (preset) => {
-    const r = updateWeekly10Config({
+  const handleStampPreset = async (preset) => {
+    const r = await updateWeekly10Config({
       rewardMode: "stamp_card",
       stampIcon: preset.icon,
       stampTitle: preset.title,
       stampTarget: preset.target,
     });
-    if (r.success) {
+    if (r?.success) {
       setCustomStampTitle(preset.title);
       showFlash(`Đã chọn Thẻ Quà: ${preset.icon} ${preset.title} (${preset.target} ô).`);
-    } else if (r.error === "TARGET_BELOW_FILLED") {
-      showFlash(`Thẻ đang có ${weekly10.stampCard.filled} ô nên chưa hạ xuống ${preset.target} ô được.`);
+    } else if (r?.error === "STAMP_CARD_LOCKED_IN_PROGRESS" || r?.error === "TARGET_BELOW_FILLED") {
+      showFlash(`Thẻ đang tích (${weekly10.stampCard.filled}/${weekly10.stampCard.target} ô) — giữ nguyên cam kết cho tới khi hoàn thành thẻ.`);
     }
   };
 
-  const handleSaveCustomStamp = () => {
+  const handleSaveCustomStamp = async () => {
     const trimmed = customStampTitle.trim();
     if (!trimmed) return;
-    const r = updateWeekly10Config({ stampTitle: trimmed });
-    if (r.success) showFlash("Đã đổi tên phần quà trên Thẻ Tích Ô.");
+    const r = await updateWeekly10Config({ stampTitle: trimmed });
+    if (r?.success) showFlash("Đã đổi tên phần quà trên Thẻ Tích Ô.");
+    else if (r?.error === "STAMP_CARD_LOCKED_IN_PROGRESS") {
+      showFlash("Thẻ đang tích ô — khóa đổi tên quà để giữ lời hứa với con.");
+    }
   };
 
-  const handleAddRule = (e) => {
+  const handleAddRule = async (e) => {
     e.preventDefault();
     const title = newRuleTitle.trim();
     if (!title || !weekly10) return;
@@ -154,19 +160,19 @@ export default function RoutinePlannerCard({ showFlash }) {
       ...(weekly10.rules || []),
       { id: `w10_r_${Date.now()}`, title, familiarized: false, enabled: true },
     ];
-    const r = updateWeekly10Config({ rules: nextRules });
-    if (r.success) {
+    const r = await updateWeekly10Config({ rules: nextRules });
+    if (r?.success) {
       setNewRuleTitle("");
       showFlash("Đã thêm quy ước mới (có 1 lần nhắc làm quen đầu tiên).");
     }
   };
 
-  const handleToggleRule = (ruleId) => {
+  const handleToggleRule = async (ruleId) => {
     if (!weekly10) return;
     const nextRules = (weekly10.rules || []).map((r) =>
       r.id === ruleId ? { ...r, enabled: !r.enabled } : r
     );
-    updateWeekly10Config({ rules: nextRules });
+    await updateWeekly10Config({ rules: nextRules });
   };
 
   const handleApplyPreset = (presetId) => {
@@ -257,15 +263,18 @@ export default function RoutinePlannerCard({ showFlash }) {
           {weekly10.rewardMode === "stamp_card" && (
             <div className="space-y-2">
               <p className="text-scale-2xs text-gray-500">
-                Cho gia đình 0đ, không thưởng màn hình: cuối tuần con tô đúng số phần còn lại lên 1 tấm thẻ quà.
+                {stampLocked
+                  ? `Thẻ đang tích (${weekly10.stampCard.filled}/${weekly10.stampCard.target} ô) — mục tiêu và tên quà được khóa để giữ cam kết với con cho tới khi hoàn thành thẻ.`
+                  : "Cho gia đình 0đ, không thưởng màn hình: cuối tuần con tô đúng số phần còn lại lên 1 tấm thẻ quà."}
               </p>
               <div className="grid grid-cols-3 gap-1.5">
                 {STAMP_PRESETS.map((p) => (
                   <button
                     key={p.target}
                     type="button"
+                    disabled={stampLocked}
                     onClick={() => handleStampPreset(p)}
-                    className={`min-h-tap rounded-xl border p-2 text-left transition-colors ${
+                    className={`min-h-tap rounded-xl border p-2 text-left transition-colors disabled:opacity-50 ${
                       weekly10.stampCard?.target === p.target
                         ? "bg-forest-light/25 border-forest text-forest-dark"
                         : "bg-sand-light border-sand text-gray-600"
@@ -279,15 +288,17 @@ export default function RoutinePlannerCard({ showFlash }) {
               <div className="flex gap-2">
                 <input
                   type="text"
+                  disabled={stampLocked}
                   value={customStampTitle}
                   onChange={(e) => setCustomStampTitle(e.target.value)}
                   placeholder="Tên món quà trên thẻ..."
-                  className="flex-1 min-h-tap bg-sand-light border border-sand rounded-xl px-3 text-scale-xs text-forest-dark"
+                  className="flex-1 min-h-tap bg-sand-light border border-sand rounded-xl px-3 text-scale-xs text-forest-dark disabled:opacity-50"
                 />
                 <button
                   type="button"
+                  disabled={stampLocked}
                   onClick={handleSaveCustomStamp}
-                  className="min-h-tap bg-white border border-sand text-forest-dark text-scale-2xs font-bold px-3 rounded-xl"
+                  className="min-h-tap bg-white border border-sand text-forest-dark text-scale-2xs font-bold px-3 rounded-xl disabled:opacity-50"
                 >
                   Lưu tên
                 </button>

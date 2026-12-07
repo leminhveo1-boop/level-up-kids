@@ -32,6 +32,7 @@ import * as journeySystem from "@/lib/game/journeys";
 import { applyOnboardingSetup as applyOnboardingSetupPure } from "@/lib/game/onboarding";
 import { generateTimetableTasks } from "@/lib/game/timetable";
 import * as weekly10System from "@/lib/game/weekly10";
+import { commitParentWeekly10Mutation } from "@/lib/game/weekly10Persistence";
 import { buildPresetTasks, buildTimetableRoutineTasks, normalizeSchedule } from "@/lib/game/routine";
 import { deliverGiftToSibling } from "@/lib/siblingGift";
 import { playSound } from "@/lib/sound";
@@ -53,6 +54,16 @@ export function GameProvider({ children }) {
   const syncTimerRef = useRef(null);
   const loadedChildRef = useRef(null);
   const lastSavedAtRef = useRef(0); // realtime echo guard
+  const stateRef = useRef(null);
+  const parentSessionPinRef = useRef(""); // P0-02: memory-only PIN for authenticated parent RPCs (never persisted)
+
+  useEffect(() => {
+    stateRef.current = state;
+  }, [state]);
+
+  const setParentSessionPin = useCallback((pin) => {
+    parentSessionPinRef.current = typeof pin === "string" ? pin : "";
+  }, []);
 
   // ---------------- LOAD (per active child; cloud-newest-wins) ----------------
   useEffect(() => {
@@ -877,34 +888,60 @@ export function GameProvider({ children }) {
   }, []);
 
   // ---------------- P1 PA3: Weekly 10 + 1 Thẻ Tích Ô + Routine Planner ----------------
-  const recordWeekly10Violation = useCallback((ruleId) => {
-    let outcome = { success: false };
-    const eventId = makeUniqueId("w10v");
-    setState((prev) => {
-      if (!prev) return prev;
-      const { state: next, result } = weekly10System.recordWeekly10Violation(prev, {
-        ruleId,
-        actor: "parent",
+  // P0-01 + P0-02: mọi mutation đặc quyền Bố Mẹ đi qua server-side atomic CAS + PIN RPC (với cloud child)
+  const runParentWeekly10 = useCallback(
+    async (eventPrefix, mutateFn, onSuccessSound = null, onConfetti = null) => {
+      const prev = stateRef.current;
+      if (!prev) return { success: false, error: "NO_STATE" };
+      const eventId = makeUniqueId(eventPrefix);
+      const committed = await commitParentWeekly10Mutation({
+        supabase,
+        isCloudChild,
+        childId: activeChildId,
+        parentPin: parentSessionPinRef.current,
+        prevState: prev,
         eventId,
+        mutateFn: (st, now) => mutateFn(st, eventId, now),
       });
-      outcome = result;
-      if (result.success) playSound(result.kind === "deducted" ? "uncomplete" : "complete");
-      return result.success ? next : prev;
-    });
-    return outcome;
-  }, []);
+      if (committed.result?.success || committed.syncedFromServer) {
+        setState(committed.state);
+        stateRef.current = committed.state;
+      }
+      if (committed.result?.error === "UNAUTHORIZED_PARENT_PIN") {
+        parentSessionPinRef.current = "";
+      }
+      if (committed.result?.success) {
+        if (onSuccessSound) {
+          const soundName = typeof onSuccessSound === "function" ? onSuccessSound(committed.result) : onSuccessSound;
+          if (soundName) playSound(soundName);
+        }
+        if (onConfetti) onConfetti(committed.result);
+      }
+      return committed.result;
+    },
+    [supabase, isCloudChild, activeChildId]
+  );
 
-  const undoWeekly10Event = useCallback(() => {
-    let outcome = { success: false };
-    setState((prev) => {
-      if (!prev) return prev;
-      const { state: next, result } = weekly10System.undoLastWeekly10Event(prev, { actor: "parent" });
-      outcome = result;
-      if (result.success) playSound("complete");
-      return result.success ? next : prev;
-    });
-    return outcome;
-  }, []);
+  const recordWeekly10Violation = useCallback(
+    (ruleId) =>
+      runParentWeekly10(
+        "w10v",
+        (prev, eventId, now) =>
+          weekly10System.recordWeekly10Violation(prev, { ruleId, actor: "parent", eventId }, now),
+        (r) => (r.kind === "deducted" ? "uncomplete" : "complete")
+      ),
+    [runParentWeekly10]
+  );
+
+  const undoWeekly10Event = useCallback(
+    () =>
+      runParentWeekly10(
+        "w10u",
+        (prev, _eventId, now) => weekly10System.undoLastWeekly10Event(prev, { actor: "parent" }, now),
+        "complete"
+      ),
+    [runParentWeekly10]
+  );
 
   const requestWeekly10Repair = useCallback((slipId) => {
     let outcome = { success: false };
@@ -918,90 +955,62 @@ export function GameProvider({ children }) {
     return outcome;
   }, []);
 
-  const approveWeekly10Repair = useCallback(() => {
-    let outcome = { success: false };
-    const eventId = makeUniqueId("w10r");
-    setState((prev) => {
-      if (!prev) return prev;
-      const { state: next, result } = weekly10System.approveWeekly10Repair(prev, { actor: "parent", eventId });
-      outcome = result;
-      if (result.success) {
-        playSound("reward");
-        fireConfetti({ particleCount: 50, spread: 50, colors: ["#2E7D32", "#2E7CD6"] });
-      }
-      return result.success ? next : prev;
-    });
-    return outcome;
-  }, []);
+  const approveWeekly10Repair = useCallback(
+    () =>
+      runParentWeekly10(
+        "w10r",
+        (prev, eventId, now) => weekly10System.approveWeekly10Repair(prev, { actor: "parent", eventId }, now),
+        "reward",
+        () => fireConfetti({ particleCount: 50, spread: 50, colors: ["#2E7D32", "#2E7CD6"] })
+      ),
+    [runParentWeekly10]
+  );
 
-  const rejectWeekly10Repair = useCallback(() => {
-    let outcome = { success: false };
-    setState((prev) => {
-      if (!prev) return prev;
-      const { state: next, result } = weekly10System.rejectWeekly10Repair(prev, { actor: "parent" });
-      outcome = result;
-      return result.success ? next : prev;
-    });
-    return outcome;
-  }, []);
+  const rejectWeekly10Repair = useCallback(
+    () =>
+      runParentWeekly10("w10rj", (prev, _eventId, now) =>
+        weekly10System.rejectWeekly10Repair(prev, { actor: "parent" }, now)
+      ),
+    [runParentWeekly10]
+  );
 
-  const settleWeekly10 = useCallback(() => {
-    let outcome = { success: false };
-    const eventId = makeUniqueId("w10s");
-    setState((prev) => {
-      if (!prev) return prev;
-      const { state: next, result } = weekly10System.settleWeekly10(prev, { actor: "parent", eventId });
-      outcome = result;
-      if (result.success) {
-        playSound("reward");
-        fireConfetti({ particleCount: 70, spread: 60, colors: ["#2E7D32", "#E8A13A"] });
-      }
-      return result.success ? next : prev;
-    });
-    return outcome;
-  }, []);
+  const settleWeekly10 = useCallback(
+    () =>
+      runParentWeekly10(
+        "w10s",
+        (prev, eventId, now) => weekly10System.settleWeekly10(prev, { actor: "parent", eventId }, now),
+        "reward",
+        () => fireConfetti({ particleCount: 70, spread: 60, colors: ["#2E7D32", "#E8A13A"] })
+      ),
+    [runParentWeekly10]
+  );
 
-  const claimWeekly10StampCard = useCallback(() => {
-    let outcome = { success: false };
-    const eventId = makeUniqueId("w10c");
-    setState((prev) => {
-      if (!prev) return prev;
-      const { state: next, result } = weekly10System.claimWeekly10StampCard(prev, { actor: "parent", eventId });
-      outcome = result;
-      if (result.success) {
-        playSound("level-up");
-        fireConfetti({ particleCount: 100, spread: 75, colors: ["#2E7CD6", "#E8A13A", "#2E7D32"] });
-      }
-      return result.success ? next : prev;
-    });
-    return outcome;
-  }, []);
+  const claimWeekly10StampCard = useCallback(
+    () =>
+      runParentWeekly10(
+        "w10c",
+        (prev, eventId, now) => weekly10System.claimWeekly10StampCard(prev, { actor: "parent", eventId }, now),
+        "level-up",
+        () => fireConfetti({ particleCount: 100, spread: 75, colors: ["#2E7CD6", "#E8A13A", "#2E7D32"] })
+      ),
+    [runParentWeekly10]
+  );
 
-  const startNewWeekly10Week = useCallback(() => {
-    let outcome = { success: false };
-    setState((prev) => {
-      if (!prev) return prev;
-      const { state: next, result } = weekly10System.startNewWeekly10Week(prev, { actor: "parent" });
-      outcome = result;
-      return result.success ? next : prev;
-    });
-    return outcome;
-  }, []);
+  const startNewWeekly10Week = useCallback(
+    () =>
+      runParentWeekly10("w10nw", (prev, _eventId, now) =>
+        weekly10System.startNewWeekly10Week(prev, { actor: "parent" }, now)
+      ),
+    [runParentWeekly10]
+  );
 
-  const updateWeekly10Config = useCallback((patch, deferToNextWeek = false) => {
-    let outcome = { success: false };
-    setState((prev) => {
-      if (!prev) return prev;
-      const { state: next, result } = weekly10System.updateWeekly10Config(prev, {
-        actor: "parent",
-        patch,
-        deferToNextWeek,
-      });
-      outcome = result;
-      return result.success ? next : prev;
-    });
-    return outcome;
-  }, []);
+  const updateWeekly10Config = useCallback(
+    (patch, deferToNextWeek = false) =>
+      runParentWeekly10("w10cfg", (prev, _eventId, now) =>
+        weekly10System.updateWeekly10Config(prev, { actor: "parent", patch, deferToNextWeek }, now)
+      ),
+    [runParentWeekly10]
+  );
 
   const applyRoutinePreset = useCallback((presetId) => {
     const built = buildPresetTasks(presetId, makeUniqueId("rp"));
@@ -1316,6 +1325,7 @@ export function GameProvider({ children }) {
         clearTomorrowPlan,
         weekly10: s.weekly10 || weekly10System.createDefaultWeekly10(),
         coPlan: s.coPlan || null,
+        setParentSessionPin,
         recordWeekly10Violation,
         undoWeekly10Event,
         requestWeekly10Repair,
@@ -1430,6 +1440,7 @@ export function GameProvider({ children }) {
       clearTaskRescue,
       saveTomorrowPlan,
       clearTomorrowPlan,
+      setParentSessionPin,
       recordWeekly10Violation,
       undoWeekly10Event,
       requestWeekly10Repair,
