@@ -220,8 +220,17 @@ export function GameProvider({ children }) {
 
     if (cloudEnabled && supabase && user && !String(reqChildId).startsWith("local_")) {
       clearTimeout(syncTimerRef.current);
+      // P0-02 (C8): Không đẩy snapshot của ngày cũ lên cloud khi đang chờ Daily Reset
+      const todayKey = weekly10System.vnDateKey(new Date());
+      if (toSave.lastResetDate && toSave.lastResetDate < todayKey) {
+        return;
+      }
       syncTimerRef.current = setTimeout(() => {
         if (activeChildIdRef.current !== reqChildId || sessionGenRef.current !== reqGen) return;
+        const liveCur = stateRef.current;
+        const liveToday = weekly10System.vnDateKey(new Date());
+        if (toSave.lastResetDate && toSave.lastResetDate < liveToday) return;
+        if (liveCur && (liveCur.tasksRevision || 0) > (toSave.tasksRevision || 0)) return;
         const nowIso = new Date().toISOString();
         // P0-01: Tách đường UPDATE runtime khỏi INSERT khởi tạo (và SQL trigger cũng đã hỗ trợ an toàn cả .upsert())
         const writePromise = cloudRowExistsRef.current

@@ -347,6 +347,144 @@ begin
 end;
 $$;
 
+-- P0-01 (C8) Helper: Server-authoritative journey stage task builder mirroring ALL 12/12 journeys
+-- in `src/lib/game/journeys.js` (`JOURNEY_CATALOG`). Used by `apply_daily_reset` when advancing
+-- journey stages so the server NEVER trusts client-supplied journey task content (title/points/verifyType).
+create or replace function public.w10_build_journey_stage_tasks(p_journey_id text, p_stage int, p_seed text)
+returns jsonb
+language plpgsql
+immutable
+as $$
+declare
+  v_catalog jsonb := '{
+    "brush_teeth_46": [
+      [{"title":"🦷 Đánh răng tối cùng bố mẹ","category":"discipline","exp":10,"points":10,"energy":8,"verifyType":"parent"}],
+      [{"title":"🦷 Đánh răng buổi sáng","category":"discipline","exp":10,"points":10,"energy":8,"verifyType":"parent"},{"title":"🌙 Đánh răng buổi tối","category":"discipline","exp":10,"points":10,"energy":8,"verifyType":"parent"}],
+      [{"title":"🦷 Tự đánh răng sáng & tối không cần ai nhắc","category":"discipline","exp":15,"points":15,"energy":10,"verifyType":"trust"}]
+    ],
+    "tidy_toys_46": [
+      [{"title":"🧸 Cất 3 món đồ chơi vào đúng chỗ","category":"help","exp":10,"points":10,"energy":8,"verifyType":"parent"}],
+      [{"title":"🧸 Cất hết đồ chơi sau mỗi lần chơi","category":"help","exp":12,"points":12,"energy":10,"verifyType":"parent"}],
+      [{"title":"🧸 Tự cất đồ chơi không cần nhắc","category":"help","exp":15,"points":15,"energy":10,"verifyType":"trust"}]
+    ],
+    "morning_dress_46": [
+      [{"title":"👕 Tự mặc 1 món (áo hoặc quần)","category":"discipline","exp":10,"points":10,"energy":8,"verifyType":"parent"}],
+      [{"title":"👕 Tự mặc cả bộ quần áo","category":"discipline","exp":12,"points":12,"energy":10,"verifyType":"parent"}],
+      [{"title":"👕 Tự chọn và mặc đồ không cần nhắc","category":"discipline","exp":15,"points":15,"energy":10,"verifyType":"trust"}]
+    ],
+    "school_bag_79": [
+      [{"title":"🎒 Soạn cặp theo thời khoá biểu cùng bố mẹ","category":"discipline","exp":15,"points":15,"energy":10,"verifyType":"parent"}],
+      [{"title":"🎒 Tự soạn cặp, bố mẹ kiểm tra lại","category":"discipline","exp":18,"points":18,"energy":12,"verifyType":"parent"}],
+      [{"title":"🎒 Tự soạn cặp không cần kiểm tra","category":"discipline","exp":20,"points":20,"energy":15,"verifyType":"trust"}]
+    ],
+    "reading_79": [
+      [{"title":"📖 Đọc sách 5 phút cùng bố mẹ","category":"intellect","exp":15,"points":15,"energy":10,"verifyType":"parent"}],
+      [{"title":"📚 Tự đọc sách 10 phút","category":"intellect","exp":18,"points":18,"energy":12,"verifyType":"focus","durationMin":10}],
+      [{"title":"📚 Tự đọc sách 15 phút","category":"intellect","exp":20,"points":20,"energy":15,"verifyType":"focus","durationMin":15}]
+    ],
+    "morning_79": [
+      [{"title":"⏰ Dậy sau tiếng chuông đầu tiên","category":"discipline","exp":15,"points":15,"energy":10,"verifyType":"parent"}],
+      [{"title":"⏰ Dậy đúng giờ","category":"discipline","exp":15,"points":15,"energy":10,"verifyType":"parent"},{"title":"🛏️ Gấp chăn màn ngay khi dậy","category":"discipline","exp":12,"points":12,"energy":8,"verifyType":"trust"}],
+      [{"title":"🌅 Tự hoàn thành buổi sáng (dậy + chăn + vệ sinh) không cần nhắc","category":"discipline","exp":20,"points":20,"energy":15,"verifyType":"trust"}]
+    ],
+    "homework_1012": [
+      [{"title":"✍️ Ngồi vào bàn học đúng giờ đã hẹn (25 phút)","category":"intellect","exp":20,"points":20,"energy":15,"verifyType":"focus","durationMin":25}],
+      [{"title":"✍️ Hoàn thành bài tập trước giờ chơi tối","category":"intellect","exp":25,"points":25,"energy":18,"verifyType":"focus","durationMin":30}],
+      [{"title":"✍️ Tự hoàn thành bài + tự kiểm tra lại trước khi cất","category":"intellect","exp":25,"points":25,"energy":18,"verifyType":"trust"}]
+    ],
+    "chores_1012": [
+      [{"title":"🍽️ Làm việc nhà của mình (con tự chọn: rửa bát / quét nhà / phơi đồ...)","category":"help","exp":20,"points":20,"energy":15,"verifyType":"parent"}],
+      [{"title":"🍽️ Làm việc nhà của mình đúng giờ, đúng chuẩn đã thống nhất","category":"help","exp":22,"points":22,"energy":16,"verifyType":"trust"}],
+      [{"title":"🍽️ Tự làm việc nhà của mình không cần nhắc","category":"help","exp":25,"points":25,"energy":18,"verifyType":"trust"}]
+    ],
+    "sleep_1012": [
+      [{"title":"😴 Lên giường đúng giờ đã hẹn","category":"discipline","exp":20,"points":20,"energy":15,"verifyType":"parent"}],
+      [{"title":"😴 Lên giường đúng giờ","category":"discipline","exp":20,"points":20,"energy":15,"verifyType":"trust"},{"title":"🌙 Nghi thức trước ngủ: vệ sinh + soạn đồ mai + vài trang sách","category":"discipline","exp":15,"points":15,"energy":10,"verifyType":"trust"}],
+      [{"title":"😴 Tự lên giường đúng giờ không cần nhắc","category":"discipline","exp":25,"points":25,"energy":18,"verifyType":"trust"}]
+    ],
+    "money_1315": [
+      [{"title":"💰 Ghi lại mọi khoản chi trong ngày (30 giây)","category":"discipline","exp":20,"points":20,"energy":15,"verifyType":"trust"}],
+      [{"title":"💰 Chia tiền tuần: Tiêu – Để dành – Chia sẻ, và ghi chép chi","category":"discipline","exp":22,"points":22,"energy":16,"verifyType":"trust"}],
+      [{"title":"💰 Chi theo kế hoạch + chốt sổ mỗi tối (1 phút)","category":"discipline","exp":25,"points":25,"energy":18,"verifyType":"trust"}]
+    ],
+    "screen_1315": [
+      [{"title":"📱 Xem & ghi lại tổng giờ màn hình hôm nay","category":"discipline","exp":20,"points":20,"energy":15,"verifyType":"trust"}],
+      [{"title":"📱 Giữ trong hạn mức tự đặt + không màn hình sau giờ ngủ","category":"discipline","exp":22,"points":22,"energy":16,"verifyType":"trust"}],
+      [{"title":"📱 Giữ hạn mức + máy ra khỏi phòng trước giờ ngủ","category":"discipline","exp":25,"points":25,"energy":18,"verifyType":"trust"}]
+    ],
+    "fitness_1315": [
+      [{"title":"💪 Vận động 10 phút (môn tự chọn)","category":"strength","exp":20,"points":20,"energy":15,"verifyType":"focus","durationMin":10}],
+      [{"title":"💪 Vận động 20 phút","category":"strength","exp":25,"points":25,"energy":18,"verifyType":"focus","durationMin":20}],
+      [{"title":"💪 Vận động 20 phút theo lịch tự xếp","category":"strength","exp":25,"points":25,"energy":18,"verifyType":"focus","durationMin":20}]
+    ]
+  }'::jsonb;
+  v_stages jsonb;
+  v_specs jsonb;
+  v_spec jsonb;
+  v_idx int := 0;
+  v_cat text;
+  v_stat_key text;
+  v_task jsonb;
+  v_out jsonb := '[]'::jsonb;
+begin
+  if p_journey_id is null or p_stage is null or p_stage < 0 or p_stage > 2 then
+    return '[]'::jsonb;
+  end if;
+  v_stages := v_catalog -> p_journey_id;
+  if v_stages is null or jsonb_typeof(v_stages) <> 'array' then
+    return '[]'::jsonb;
+  end if;
+  v_specs := v_stages -> p_stage;
+  if v_specs is null or jsonb_typeof(v_specs) <> 'array' then
+    return '[]'::jsonb;
+  end if;
+
+  for v_spec in select value from jsonb_array_elements(v_specs) loop
+    v_cat := coalesce(v_spec ->> 'category', 'discipline');
+    v_stat_key := case v_cat
+      when 'strength' then 'strength'
+      when 'intellect' then 'intellect'
+      when 'creative' then 'creative'
+      when 'help' then 'help'
+      when 'connection' then 'help'
+      else 'discipline'
+    end;
+
+    v_task := jsonb_build_object(
+      'id', 'j_' || p_journey_id || '_s' || p_stage::text || '_' || v_idx::text || '_' || coalesce(p_seed, ''),
+      'title', v_spec ->> 'title',
+      'exp', (v_spec ->> 'exp')::int,
+      'points', (v_spec ->> 'points')::int,
+      'energy', (v_spec ->> 'energy')::int,
+      'category', v_cat,
+      'completed', false,
+      'completedDate', '',
+      'pendingPoints', 0,
+      'earnedPoints', 0,
+      'earnedCoinReward', 0,
+      'earnedEnergy', 0,
+      'statKey', v_stat_key,
+      'statVal', 2,
+      'custom', true,
+      'isMandatory', false,
+      'verifyType', v_spec ->> 'verifyType',
+      'journeyId', p_journey_id,
+      'journeyStage', p_stage,
+      'missStreak', 0
+    );
+
+    if (v_spec ->> 'verifyType') = 'focus' and (v_spec ? 'durationMin') then
+      v_task := jsonb_set(v_task, '{durationMin}', v_spec -> 'durationMin', true);
+    end if;
+
+    v_out := v_out || jsonb_build_array(v_task);
+    v_idx := v_idx + 1;
+  end loop;
+
+  return v_out;
+end;
+$$;
+
 -- P1-03 + P0-01 (C6) Helper: on direct client UPDATE, preserve parent-defined task catalog/config
 -- AND server-owned `habitStreak` (cannot forge habitStreak=13 to delete parent tasks at daily reset).
 create or replace function public.w10_sanitize_kid_tasks(p_old_tasks jsonb, p_new_tasks jsonb, p_today text)
@@ -521,7 +659,6 @@ declare
   v_new_reset_date text;
   v_old_tasks_rev int;
   v_new_tasks_rev int;
-  v_is_stale_autosave boolean := false;
 begin
   -- Authorized server RPC transaction or service-role maintenance bypasses
   if current_setting('app.weekly10_rpc', true) = '1' then
@@ -548,21 +685,23 @@ begin
   end if;
 
   if tg_op = 'UPDATE' then
-    -- Detect stale autosave from a previous calendar day or older tasksRevision (P0-02 C6):
-    -- prevents yesterday's completed tasks in a delayed autosave from being stamped as today's completions!
+    -- Detect stale autosave from a previous calendar day or older tasksRevision (P0-02 C6/C8):
+    -- Rejects the ENTIRE stale snapshot (`return null`) so ZERO committed server fields
+    -- (points, heroCoins, allowance, trustScore, treeGrowth, rewards, tasks, journey, updated_at)
+    -- can EVER be clobbered by a delayed client autosave arriving after Daily Reset or Parent Sync!
     v_old_reset_date := coalesce(old.state ->> 'lastResetDate', '');
     v_new_reset_date := coalesce(new.state ->> 'lastResetDate', '');
     v_old_tasks_rev := coalesce((old.state ->> 'tasksRevision')::int, 0);
     v_new_tasks_rev := case
       when new.state ? 'tasksRevision' and jsonb_typeof(new.state -> 'tasksRevision') = 'number'
         then floor((new.state ->> 'tasksRevision')::numeric)::int
-      else v_old_tasks_rev
+      else -1
     end;
 
     if (v_old_reset_date <> '' and v_new_reset_date <> '' and v_new_reset_date < v_old_reset_date)
        or (v_old_reset_date <> '' and v_new_reset_date = '' and v_old_reset_date = v_today)
-       or (v_new_tasks_rev < v_old_tasks_rev) then
-      v_is_stale_autosave := true;
+       or (v_old_tasks_rev > 0 and v_new_tasks_rev < v_old_tasks_rev) then
+      return null;
     end if;
 
     -- 1. weekly10 completely immutable via direct PostgREST upsert/update
@@ -572,7 +711,7 @@ begin
       new.state := jsonb_set(coalesce(new.state, '{}'::jsonb), '{weekly10}', public.default_weekly10_jsonb(now()), true);
     end if;
 
-    -- 2. P0-02 (C5/C6): Protect ALL server/parent-owned planning config fields from stale kid autosave
+    -- 2. P0-02 (C5/C6): Protect ALL server/parent-owned planning config fields from direct client overwrite
     new.state := jsonb_set(new.state, '{tasksRevision}', coalesce(old.state -> 'tasksRevision', '0'::jsonb), true);
     new.state := jsonb_set(new.state, '{processedTaskEventIds}', coalesce(old.state -> 'processedTaskEventIds', '[]'::jsonb), true);
     if old.state ? 'timetable' then
@@ -588,19 +727,14 @@ begin
       new.state := jsonb_set(new.state, '{lastResetDate}', old.state -> 'lastResetDate', true);
     end if;
 
-    -- 3. P1-03 + P0-02 (C6): If stale autosave from previous day/revision, keep old tasks untouched;
-    --    otherwise preserve parent-configured task structure + server-owned habitStreak + VN completedDate.
+    -- 3. P1-03 + P0-02 (C6): Preserve parent-configured task structure + server-owned habitStreak + VN completedDate.
     if old.state ? 'tasks' and jsonb_typeof(old.state -> 'tasks') = 'array' then
-      if v_is_stale_autosave then
-        new.state := jsonb_set(new.state, '{tasks}', old.state -> 'tasks', true);
-      else
-        new.state := jsonb_set(
-          new.state,
-          '{tasks}',
-          public.w10_sanitize_kid_tasks(old.state -> 'tasks', new.state -> 'tasks', v_today),
-          true
-        );
-      end if;
+      new.state := jsonb_set(
+        new.state,
+        '{tasks}',
+        public.w10_sanitize_kid_tasks(old.state -> 'tasks', new.state -> 'tasks', v_today),
+        true
+      );
     elsif new.state ? 'tasks' then
       new.state := jsonb_set(new.state, '{tasks}', public.w10_reset_inserted_tasks(new.state -> 'tasks'), true);
     end if;
@@ -722,7 +856,7 @@ declare
   v_j_record jsonb;
   v_next_habit_streak int;
   v_tt_generated jsonb;
-  v_journey_added int := 0;
+  v_j_next_tasks jsonb;
   v_released_points int := 0;
   v_released_coins int := 0;
   v_pending_approved int := 0;
@@ -904,9 +1038,9 @@ begin
   -- - Step 1 (Journey): Uses exact `journeys.js` schema (`stage`, `dayInStage`, `successDays`,
   --   `totalDays`, `stageSuccessDays`, `seed`; 3 stages x 7 days):
   --     * dayInStage < 7: keeps existing DB stage tasks intact (even if payload sends empty tasks).
-  --     * dayInStage >= 7 & stage < 2: advances stage + 1; requires valid next-stage tasks
-  --       matching `journeyId`, `journeyStage = stage + 1`, and id prefix `j_<id>_s<nextStage>_`
-  --       (fail-closed `MISSING_JOURNEY_STAGE_TASKS` if omitted).
+  --     * dayInStage >= 7 & stage < 2: advances stage + 1; server authoritatively generates
+  --       next-stage tasks directly from fixed catalog `w10_build_journey_stage_tasks`
+  --       (ignores client payload task content completely; fail-closed `UNKNOWN_JOURNEY_ID` if invalid).
   --     * dayInStage >= 7 & stage >= 2: completes journey, keeps final-stage tasks as regular
   --       daily tasks (strips journeyId/journeyStage), and appends to `journeysCompleted`.
   -- - Step 2 (Timetable): Server regenerates next-day timetable tasks directly from DB
@@ -1104,39 +1238,21 @@ begin
       v_sanitized_tasks := v_sanitized_tasks || jsonb_build_array(v_old_task);
     end loop;
 
-    -- Step 3: When advancing journey stage (0->1 or 1->2), validate next-stage tasks strictly (fail-closed if missing!)
+    -- Step 3 (P0-01 C8): Server-authoritatively generates next-stage journey tasks directly from
+    -- fixed catalog `w10_build_journey_stage_tasks` (ZERO trust in client-supplied payload tasks!).
+    -- Even if client sends forged points/title/verifyType under valid IDs, payload is completely ignored.
     if v_old_j_id <> '' and v_j_day >= 7 and v_old_j_stage < 2 then
-      if p_payload ? 'tasks' and jsonb_typeof(p_payload -> 'tasks') = 'array' then
-        for v_task in select value from jsonb_array_elements(p_payload -> 'tasks') loop
-          exit when v_journey_added >= 5;
-          if jsonb_typeof(v_task) = 'object'
-             and coalesce(v_task ->> 'journeyId', '') = v_old_j_id
-             and coalesce((v_task ->> 'journeyStage')::int, -1) = v_next_stage
-             and coalesce(v_task ->> 'source', '') <> 'timetable'
-             and coalesce(v_task ->> 'id', '') like ('j_' || v_old_j_id || '_s' || v_next_stage::text || '_%') then
-            v_rid := coalesce(v_task ->> 'id', '');
-            if v_rid <> '' and not (v_rid = any(v_seen_ids)) then
-              v_seen_ids := array_append(v_seen_ids, v_rid);
-              v_journey_added := v_journey_added + 1;
-              v_sanitized_tasks := v_sanitized_tasks || jsonb_build_array(
-                v_task || jsonb_build_object(
-                  'completed', false,
-                  'completedDate', '',
-                  'pendingPoints', 0,
-                  'earnedPoints', 0,
-                  'earnedCoinReward', 0,
-                  'earnedEnergy', 0,
-                  'missStreak', greatest(0, coalesce((v_task ->> 'missStreak')::int, 0))
-                )
-              );
-            end if;
-          end if;
-        end loop;
+      v_j_next_tasks := public.w10_build_journey_stage_tasks(v_old_j_id, v_next_stage, v_old_j_seed);
+      if jsonb_array_length(v_j_next_tasks) = 0 then
+        return jsonb_build_object('ok', false, 'error', 'UNKNOWN_JOURNEY_ID');
       end if;
-
-      if v_journey_added = 0 then
-        return jsonb_build_object('ok', false, 'error', 'MISSING_JOURNEY_STAGE_TASKS');
-      end if;
+      for v_task in select value from jsonb_array_elements(v_j_next_tasks) loop
+        v_rid := coalesce(v_task ->> 'id', '');
+        if v_rid <> '' and not (v_rid = any(v_seen_ids)) then
+          v_seen_ids := array_append(v_seen_ids, v_rid);
+          v_sanitized_tasks := v_sanitized_tasks || jsonb_build_array(v_task);
+        end if;
+      end loop;
     end if;
 
     -- Step 4: Server-authoritatively generate next-day timetable tasks directly from DB `state.timetable`

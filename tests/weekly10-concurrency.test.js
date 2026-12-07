@@ -15,7 +15,7 @@ import {
 } from "@/lib/game/weekly10Persistence";
 import { vnDateParts } from "@/lib/game/routine";
 import { createInitialState } from "@/lib/game/constants";
-import { startJourney } from "@/lib/game/journeys";
+import { startJourney, JOURNEY_CATALOG } from "@/lib/game/journeys";
 import { resetDailyTasks as resetDailyTasksPure } from "@/lib/game/economy";
 import { migrateState } from "@/lib/game/migrate";
 
@@ -538,121 +538,233 @@ describe("Candidate 5 — Mandatory Real PostgreSQL 18 Full 21-Migration Chain I
     expect(afterDupDaily.points).toBe(135);
     expect(afterDupDaily.heroCoins).toBe(15);
 
-    // 5. P0-01 (C7): Chạy tiếp Lộ Trình `reading_79` THẬT qua hết 3 giai đoạn (stage 0 -> stage 1 -> stage 2 -> hoàn thành!)
-    //    bằng `resetDailyTasksPure()` thật từ `economy.js` / `journeys.js`:
-    // (a) Ngày thứ 7 của stage 0: nếu payload thiếu task stage 1 -> server FAIL-CLOSED `MISSING_JOURNEY_STAGE_TASKS`!
-    runSqlSync(`
-      update public.game_states
-      set state = jsonb_set(
-        jsonb_set(state, '{lastResetDate}', '"${yesterday}"'::jsonb, true),
-        '{journey}',
-        (state -> 'journey') || '{"stage":0,"dayInStage":6,"totalDays":6,"successDays":6,"stageSuccessDays":6}'::jsonb,
-        true
-      )
-      where child_id = '${child3}'::uuid;
-    `);
-    const missingStage1 = await dispatchOnRealPg({
-      childId: child3,
-      action: "apply_daily_reset",
-      payload: { tasks: [] },
-      expectedRevision: 5,
-      eventId: "e_j_miss_s1",
-      pin: null,
-    });
-    expect(missingStage1).toMatchObject({ ok: false, error: "MISSING_JOURNEY_STAGE_TASKS" });
-
-    // Chạy bằng `resetDailyTasksPure` thật -> chuyển stage 0 -> 1 trên PostgreSQL 18!
-    const stEndS0 = JSON.parse(runSqlSync(`select state::text from public.game_states where child_id = '${child3}'::uuid;`));
-    const computedS1 = resetDailyTasksPure(stEndS0, () => 0.5, yesterday, new Date());
-    const toStage1 = await dispatchOnRealPg({
-      childId: child3,
-      action: "apply_daily_reset",
-      payload: { tasks: computedS1.tasks, journey: computedS1.journey },
-      expectedRevision: 5,
-      eventId: "e_j_to_s1",
-      pin: null,
-    });
-    expect(toStage1.ok).toBe(true);
-    expect(toStage1.journey).toMatchObject({ id: "reading_79", stage: 1, dayInStage: 0, stageSuccessDays: 0, totalDays: 7 });
-    expect(toStage1.tasks.some((t) => t.journeyId === "reading_79" && t.journeyStage === 1)).toBe(true);
-    expect(toStage1.tasks.some((t) => t.journeyId === "reading_79" && t.journeyStage === 0)).toBe(false);
-
-    // (b) Ngày thứ 7 của stage 1 -> chuyển stage 1 -> 2 bằng `resetDailyTasksPure` thật!
-    runSqlSync(`
-      update public.game_states
-      set state = jsonb_set(
-        jsonb_set(state, '{lastResetDate}', '"${yesterday}"'::jsonb, true),
-        '{journey}',
-        (state -> 'journey') || '{"stage":1,"dayInStage":6,"totalDays":13,"successDays":13,"stageSuccessDays":6}'::jsonb,
-        true
-      )
-      where child_id = '${child3}'::uuid;
-    `);
-    const stEndS1 = JSON.parse(runSqlSync(`select state::text from public.game_states where child_id = '${child3}'::uuid;`));
-    const computedS2 = resetDailyTasksPure(stEndS1, () => 0.5, yesterday, new Date());
-    const toStage2 = await dispatchOnRealPg({
-      childId: child3,
-      action: "apply_daily_reset",
-      payload: { tasks: computedS2.tasks, journey: computedS2.journey },
-      expectedRevision: 6,
-      eventId: "e_j_to_s2",
-      pin: null,
-    });
-    expect(toStage2.ok).toBe(true);
-    expect(toStage2.journey).toMatchObject({ id: "reading_79", stage: 2, dayInStage: 0, totalDays: 14 });
-    expect(toStage2.tasks.some((t) => t.journeyId === "reading_79" && t.journeyStage === 2)).toBe(true);
-    const stage2TaskIds = toStage2.tasks.filter((t) => t.journeyId === "reading_79").map((t) => t.id);
-
-    // (c) Ngày thứ 7 của stage 2 (ngày 21) -> HOÀN THÀNH LỘ TRÌNH:
-    //     journey -> null, journeysCompleted ghi nhận reading_79 (totalDays=21, weeks=3),
-    //     và các task giai đoạn cuối Ở LẠI làm bổn phận thường ngày (đã gỡ journeyId/journeyStage)!
-    runSqlSync(`
-      update public.game_states
-      set state = jsonb_set(
-        jsonb_set(state, '{lastResetDate}', '"${yesterday}"'::jsonb, true),
-        '{journey}',
-        (state -> 'journey') || '{"stage":2,"dayInStage":6,"totalDays":20,"successDays":20,"stageSuccessDays":6}'::jsonb,
-        true
-      )
-      where child_id = '${child3}'::uuid;
-    `);
-    const stEndS2 = JSON.parse(runSqlSync(`select state::text from public.game_states where child_id = '${child3}'::uuid;`));
-    const computedDone = resetDailyTasksPure(stEndS2, () => 0.5, yesterday, new Date());
-    const journeyDone = await dispatchOnRealPg({
-      childId: child3,
-      action: "apply_daily_reset",
-      payload: { tasks: computedDone.tasks, journey: computedDone.journey },
-      expectedRevision: 7,
-      eventId: "e_j_complete",
-      pin: null,
-    });
-    expect(journeyDone.ok).toBe(true);
-    expect(journeyDone.journey).toBeNull();
-    expect(journeyDone.journeysCompleted).toHaveLength(1);
-    expect(journeyDone.journeysCompleted[0]).toMatchObject({ id: "reading_79", totalDays: 21, weeks: 3 });
-    expect(journeyDone.lastJourneyCompleted).toMatchObject({ id: "reading_79", totalDays: 21 });
-    for (const s2Id of stage2TaskIds) {
-      const keptTask = journeyDone.tasks.find((t) => t.id === s2Id);
-      expect(keptTask).toBeTruthy();
-      expect(keptTask.journeyId).toBeUndefined();
-      expect(keptTask.journeyStage).toBeUndefined();
-    }
-
-    // 6. P0-02 (C6/C7): Stale autosave từ HÔM QUA (`lastResetDate=yesterday`, `tasksRevision=7`, `tk_keep.completed=true`)
-    //    bay tới SAU KHI daily reset đã chạy -> Trigger KHÓA ĐỨNG, KHÔNG tái ghi completed=true thành hôm nay!
+    // 4b. P0-02 (C8): Daily Reset -> Escrow commit -> Stale autosave đến muộn PHẢI bị từ chối TOÀN BỘ snapshot!
+    //     Cả 2 đòn (snapshot hôm qua rev=4 VÀ snapshot giả cùng ngày rev=4 < 5) tuyệt đối KHÔNG được xóa 35 điểm, 5 xu, trust, treeGrowth, rewards!
+    const preResetStalePayload = JSON.stringify({
+      lastResetDate: yesterday,
+      tasksRevision: 4,
+      points: 100,
+      heroCoins: 10,
+      allowance: { periodKey: "", earnedCoins: 0 },
+      trustScore: 60,
+      treeGrowth: 4,
+      rewards: [{ id: "rw1", title: "Kem", cost: 30, parentApproved: true }],
+      timetable: null,
+      journey: { id: "hacked" },
+      tasks: [{ id: "tk_keep", completed: true }],
+    }).replace(/'/g, "''");
     await runAsAuthenticated(`
       insert into public.game_states (child_id, state, updated_at)
-      values ('${child3}'::uuid, '{"timetable":null,"journey":{"id":"hacked"},"lastResetDate":"${yesterday}","tasksRevision":7,"tasks":[{"id":"tk_keep","completed":true}]}'::jsonb, now())
+      values ('${child3}'::uuid, '${preResetStalePayload}'::jsonb, now())
       on conflict (child_id) do update set state = excluded.state, updated_at = excluded.updated_at;
     `);
-    const afterStaleAutosave = JSON.parse(runSqlSync(`select state::text from public.game_states where child_id = '${child3}'::uuid;`));
-    expect(afterStaleAutosave.tasksRevision).toBe(8);
-    expect(afterStaleAutosave.lastResetDate).toBe(today);
-    expect(afterStaleAutosave.timetable).toMatchObject({ enabled: true, subjects: { s1: { name: "Toán" } } });
-    expect(afterStaleAutosave.journey).toBeNull();
-    expect(afterStaleAutosave.tasks.find((t) => t.id === "tk_keep")).toMatchObject({ completed: false, completedDate: "" });
+    const staleRevSameDayPayload = JSON.stringify({
+      lastResetDate: today,
+      tasksRevision: 4,
+      points: 100,
+      heroCoins: 10,
+      allowance: { periodKey: "", earnedCoins: 0 },
+      trustScore: 60,
+      treeGrowth: 4,
+      rewards: [{ id: "rw1", title: "Kem", cost: 30, parentApproved: true }],
+      tasks: [{ id: "tk_keep", completed: true }],
+    }).replace(/'/g, "''");
+    await runAsAuthenticated(`
+      insert into public.game_states (child_id, state, updated_at)
+      values ('${child3}'::uuid, '${staleRevSameDayPayload}'::jsonb, now())
+      on conflict (child_id) do update set state = excluded.state, updated_at = excluded.updated_at;
+    `);
+    const afterStaleOverEscrow = JSON.parse(runSqlSync(`select state::text from public.game_states where child_id = '${child3}'::uuid;`));
+    expect(afterStaleOverEscrow.points).toBe(135);
+    expect(afterStaleOverEscrow.heroCoins).toBe(15);
+    expect(afterStaleOverEscrow.allowance.earnedCoins).toBe(5);
+    expect(afterStaleOverEscrow.trustScore).toBe(61);
+    expect(afterStaleOverEscrow.treeGrowth).toBe(5);
+    expect(afterStaleOverEscrow.rewards[0].parentApproved).toBe(false);
+    expect(afterStaleOverEscrow.tasksRevision).toBe(5);
+    expect(afterStaleOverEscrow.lastResetDate).toBe(today);
+    expect(afterStaleOverEscrow.timetable).toMatchObject({ enabled: true, subjects: { s1: { name: "Toán" } } });
+    expect(afterStaleOverEscrow.tasks.find((t) => t.id === "tk_keep")).toMatchObject({ completed: false, completedDate: "" });
 
-    // 7. P1-01 (C5/C6): Partial failure onboarding retry
+    // 5a. P0-01 (C8): Xác thực 100% PARITY giữa catalog server SQL (`w10_build_journey_stage_tasks`) và `JOURNEY_CATALOG` (12/12 journeys x 3 stages)
+    const statMap = { strength: "strength", intellect: "intellect", creative: "creative", help: "help", connection: "help" };
+    for (const jDef of JOURNEY_CATALOG) {
+      expect(jDef.stages).toHaveLength(3);
+      for (let sIdx = 0; sIdx < 3; sIdx++) {
+        const sqlTasks = JSON.parse(
+          runSqlSync(`select public.w10_build_journey_stage_tasks('${jDef.id}', ${sIdx}, 'seed42')::text;`)
+        );
+        expect(sqlTasks).toHaveLength(jDef.stages[sIdx].tasks.length);
+        jDef.stages[sIdx].tasks.forEach((spec, tIdx) => {
+          expect(sqlTasks[tIdx]).toMatchObject({
+            id: `j_${jDef.id}_s${sIdx}_${tIdx}_seed42`,
+            title: spec.title,
+            category: spec.category,
+            exp: spec.exp,
+            points: spec.points,
+            energy: spec.energy,
+            verifyType: spec.verifyType,
+            statKey: statMap[spec.category] || "discipline",
+            statVal: 2,
+            custom: true,
+            isMandatory: false,
+            journeyId: jDef.id,
+            journeyStage: sIdx,
+          });
+          if (spec.verifyType === "focus") {
+            expect(sqlTasks[tIdx].durationMin).toBe(spec.durationMin);
+          } else {
+            expect(sqlTasks[tIdx].durationMin).toBeUndefined();
+          }
+        });
+      }
+    }
+
+    // 5b. P0-01 (C8): Chạy TUẦN TỰ ĐỦ 21 LẦN `apply_daily_reset` (ngày 1 -> 21, KHÔNG nhảy cóc!)
+    //     trên Lộ Trình `reading_79` khởi tạo từ `startJourney()` thật + kiểm chứng payload ĐÚNG ID SAI NỘI DUNG bị bỏ qua 100%!
+    const journeySeed = startedReal.state.journey.seed;
+    let curTasksRev = 5; // Sau ngày 1 (stage 0, dayInStage=1, totalDays=1, successDays=1)
+    let stage2TaskIds = [];
+
+    for (let day = 2; day <= 21; day++) {
+      // Con hoàn thành nhiệm vụ Lộ Trình hôm nay qua đường `.upsert()` thật (cùng tasksRevision hiện tại)
+      const curDbState = JSON.parse(runSqlSync(`select state::text from public.game_states where child_id = '${child3}'::uuid;`));
+      const completedTodayPayload = JSON.stringify({
+        ...curDbState,
+        lastResetDate: today,
+        tasksRevision: curTasksRev,
+        tasks: curDbState.tasks.map((t) => (t.journeyId === "reading_79" ? { ...t, completed: true } : t)),
+      }).replace(/'/g, "''");
+      await runAsAuthenticated(`
+        insert into public.game_states (child_id, state, updated_at)
+        values ('${child3}'::uuid, '${completedTodayPayload}'::jsonb, now())
+        on conflict (child_id) do update set state = excluded.state, updated_at = excluded.updated_at;
+      `);
+
+      // Qua ngày lịch mới (mô phỏng 00:00 hôm sau) rồi gọi `apply_daily_reset`
+      runSqlSync(`
+        update public.game_states
+        set state = jsonb_set(state, '{lastResetDate}', '"${yesterday}"'::jsonb, true)
+        where child_id = '${child3}'::uuid;
+      `);
+
+      // ĐẶC BIỆT tại ngày 7 (chuyển stage 0 -> 1): gửi payload ĐÚNG ID/seed/journeyId/journeyStage nhưng FORGED nội dung!
+      const resetPayload =
+        day === 7
+          ? {
+              tasks: [
+                {
+                  id: `j_reading_79_s1_0_${journeySeed}`,
+                  title: "HACK 999K ĐIỂM",
+                  category: "intellect",
+                  exp: 999999,
+                  points: 999999,
+                  energy: 999,
+                  verifyType: "trust",
+                  journeyId: "reading_79",
+                  journeyStage: 1,
+                },
+              ],
+            }
+          : { tasks: [] };
+
+      const dayRes = await dispatchOnRealPg({
+        childId: child3,
+        action: "apply_daily_reset",
+        payload: resetPayload,
+        expectedRevision: curTasksRev,
+        eventId: `e_j_seq_day_${day}`,
+        pin: null,
+      });
+      expect(dayRes.ok).toBe(true);
+      curTasksRev += 1;
+      expect(dayRes.tasksRevision).toBe(curTasksRev);
+
+      if (day < 7) {
+        expect(dayRes.journey).toMatchObject({ id: "reading_79", stage: 0, dayInStage: day, totalDays: day, successDays: day });
+      } else if (day === 7) {
+        // Xác minh chuyển stage 0 -> 1: server BỎ QUA 100% payload forged và tự sinh đúng task stage 1 từ catalog!
+        expect(dayRes.journey).toMatchObject({ id: "reading_79", stage: 1, dayInStage: 0, stageSuccessDays: 0, totalDays: 7, successDays: 7 });
+        const s1Tasks = dayRes.tasks.filter((t) => t.journeyId === "reading_79");
+        expect(s1Tasks).toHaveLength(1);
+        expect(s1Tasks[0]).toMatchObject({
+          id: `j_reading_79_s1_0_${journeySeed}`,
+          title: "📚 Tự đọc sách 10 phút",
+          points: 18,
+          exp: 18,
+          energy: 12,
+          verifyType: "focus",
+          durationMin: 10,
+          journeyId: "reading_79",
+          journeyStage: 1,
+        });
+        expect(s1Tasks[0].title).not.toContain("HACK");
+        expect(s1Tasks[0].points).not.toBe(999999);
+      } else if (day < 14) {
+        expect(dayRes.journey).toMatchObject({ id: "reading_79", stage: 1, dayInStage: day - 7, totalDays: day, successDays: day });
+      } else if (day === 14) {
+        expect(dayRes.journey).toMatchObject({ id: "reading_79", stage: 2, dayInStage: 0, stageSuccessDays: 0, totalDays: 14, successDays: 14 });
+        const s2Tasks = dayRes.tasks.filter((t) => t.journeyId === "reading_79");
+        expect(s2Tasks).toHaveLength(1);
+        expect(s2Tasks[0]).toMatchObject({
+          id: `j_reading_79_s2_0_${journeySeed}`,
+          title: "📚 Tự đọc sách 15 phút",
+          points: 20,
+          exp: 20,
+          energy: 15,
+          verifyType: "focus",
+          durationMin: 15,
+          journeyId: "reading_79",
+          journeyStage: 2,
+        });
+        stage2TaskIds = s2Tasks.map((t) => t.id);
+      } else if (day < 21) {
+        expect(dayRes.journey).toMatchObject({ id: "reading_79", stage: 2, dayInStage: day - 14, totalDays: day, successDays: day });
+      } else {
+        // Ngày 21 -> HOÀN THÀNH LỘ TRÌNH: journey -> null, journeysCompleted ghi nhận 21/21, task stage 2 ở lại làm việc thường ngày!
+        expect(dayRes.journey).toBeNull();
+        expect(dayRes.journeysCompleted).toHaveLength(1);
+        expect(dayRes.journeysCompleted[0]).toMatchObject({ id: "reading_79", totalDays: 21, successDays: 21, weeks: 3 });
+        expect(dayRes.lastJourneyCompleted).toMatchObject({ id: "reading_79", totalDays: 21, successDays: 21 });
+        expect(stage2TaskIds.length).toBeGreaterThan(0);
+        for (const s2Id of stage2TaskIds) {
+          const keptTask = dayRes.tasks.find((t) => t.id === s2Id);
+          expect(keptTask).toBeTruthy();
+          expect(keptTask.journeyId).toBeUndefined();
+          expect(keptTask.journeyStage).toBeUndefined();
+        }
+      }
+    }
+
+    // Kiểm chứng fail-closed `UNKNOWN_JOURNEY_ID` khi lộ trình lạ không thuộc catalog cố chuyển giai đoạn
+    runSqlSync(`
+      update public.game_states
+      set state = jsonb_set(
+        jsonb_set(state, '{lastResetDate}', '"${yesterday}"'::jsonb, true),
+        '{journey}',
+        '{"id":"forged_unknown_journey","stage":0,"dayInStage":6,"totalDays":6,"successDays":6,"stageSuccessDays":6,"seed":"x1"}'::jsonb,
+        true
+      )
+      where child_id = '${child3}'::uuid;
+    `);
+    const unknownJRes = await dispatchOnRealPg({
+      childId: child3,
+      action: "apply_daily_reset",
+      payload: { tasks: [{ id: "j_forged_unknown_journey_s1_0_x1", journeyId: "forged_unknown_journey", journeyStage: 1, points: 9999 }] },
+      expectedRevision: curTasksRev,
+      eventId: "e_j_unknown_failclosed",
+      pin: null,
+    });
+    expect(unknownJRes).toMatchObject({ ok: false, error: "UNKNOWN_JOURNEY_ID" });
+    // Khôi phục journey = null & lastResetDate = today sau test fail-closed
+    runSqlSync(`
+      update public.game_states
+      set state = jsonb_set(jsonb_set(state, '{journey}', 'null'::jsonb, true), '{lastResetDate}', '"${today}"'::jsonb, true)
+      where child_id = '${child3}'::uuid;
+    `);
+
+    // 6. P1-01 (C5/C6): Partial failure onboarding retry
+    const finalChild3 = JSON.parse(runSqlSync(`select state::text from public.game_states where child_id = '${child3}'::uuid;`));
     const retrySetNull = await runAsAuthenticated(`select public.set_parent_pin('${VALID_PIN}', null)::text;`);
     expect(retrySetNull).toBe("false");
     const retryVerify = await runAsAuthenticated(`select public.verify_parent_pin('${VALID_PIN}')::text;`);
@@ -660,14 +772,14 @@ describe("Candidate 5 — Mandatory Real PostgreSQL 18 Full 21-Migration Chain I
     const retrySync = await dispatchOnRealPg({
       childId: child3,
       action: "sync_parent_tasks",
-      payload: { tasks: afterStaleAutosave.tasks },
-      expectedRevision: 8,
+      payload: { tasks: finalChild3.tasks },
+      expectedRevision: curTasksRev,
       eventId: "e_onboard_retry",
       pin: VALID_PIN,
     });
     expect(retrySync.ok).toBe(true);
-    expect(retrySync.tasksRevision).toBe(9);
-  });
+    expect(retrySync.tasksRevision).toBe(curTasksRev + 1);
+  }, 30000);
 
   test("P1-03 (R05 A -> B -> A trong 10s) + P1-02 (Multi-week unsettledWeeks[] & Khóa Thẻ Tích Ô cam kết tuần cũ) + Concurrency tuần 53", async () => {
     // 1. P1-03 / R05: Chuỗi A (0s) -> B (2s) -> A (4s) trong 10s với eventId khác nhau -> A lần 2 PHẢI bị chặn!
