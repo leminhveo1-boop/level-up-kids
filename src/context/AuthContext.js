@@ -229,10 +229,17 @@ export function AuthProvider({ children }) {
   );
 
   const deleteChild = useCallback(
-    async (childId) => {
-      if (cloudEnabled && supabase && user) {
-        const { error } = await supabase.from("children").delete().eq("id", childId);
+    async (childId, parentPin = "") => {
+      if (cloudEnabled && supabase && user && !String(childId).startsWith("local_")) {
+        if (!parentPin || typeof parentPin !== "string") {
+          return { success: false, error: "UNAUTHORIZED_PARENT_PIN" };
+        }
+        const { data, error } = await supabase.rpc("delete_child_with_pin", {
+          p_child_id: childId,
+          p_parent_pin: parentPin,
+        });
         if (error) return { success: false, error: error.message };
+        if (!data?.ok) return { success: false, error: data?.error || "DELETE_FAILED" };
       } else {
         const next = childProfiles.filter((c) => c.id !== childId);
         localStorage.setItem(LOCAL_CHILDREN_KEY, JSON.stringify(next));

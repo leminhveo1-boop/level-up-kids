@@ -20,7 +20,26 @@ const PARENT_ONLY_ACTIONS = new Set([
   "settle_week",
   "claim_stamp_card",
   "update_config",
+  "sync_parent_tasks",
 ]);
+
+/**
+ * P0-01: Chỉ merge `weekly10` đã commit từ server vào state hiện tại bằng functional updater,
+ * tuyệt đối không ghi đè toàn bộ state từ snapshot trước `await`.
+ * Từ chối nếu hồ sơ trẻ (`childId`) hoặc session generation đã đổi, hoặc revision phản hồi cũ hơn.
+ */
+export function mergeCommittedWeekly10State(
+  currentState,
+  committedWeekly10,
+  { expectedChildId, currentChildId, expectedGen, currentGen, now = new Date() } = {}
+) {
+  if (!currentState || !committedWeekly10) return currentState;
+  if (expectedChildId !== currentChildId || expectedGen !== currentGen) return currentState;
+  const curRev = Number.isInteger(currentState.weekly10?.revision) ? currentState.weekly10.revision : -1;
+  const normalized = normalizeWeekly10(committedWeekly10, now);
+  if (normalized.revision < curRev) return currentState;
+  return { ...currentState, weekly10: normalized };
+}
 
 /**
  * Dispatch một action weekly10 lên server RPC (cloud) hoặc local engine (demo/local).

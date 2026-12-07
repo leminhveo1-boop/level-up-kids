@@ -40,6 +40,7 @@ import { groupSignals } from "./scoreboard";
 import { evaluateScaffoldLevel } from "./scaffolding";
 import { isConsciouslyHandled, clearRescue } from "./rescue";
 import { dateKey } from "./planning";
+import { vnDateKey } from "./weekly10";
 
 /* ===================================================================
  * Pha E — LƯƠNG XU MINH BẠCH CÓ TRẦN (spec SPEC_KINH_TE_XU_MINH_BACH.md)
@@ -251,6 +252,7 @@ export function completeTask(state, taskId, rng = Math.random, opts = {}) {
       ? {
           ...t,
           completed: true,
+          completedDate: vnDateKey(new Date(now)),
           // Same-day re-tick of a previously-approved task restores approval
           // instantly (grace path — no double verification, no re-escrow)
           approval: approvalStatus,
@@ -387,7 +389,7 @@ export function rejectTask(state, taskId, reasonId = null) {
       ...state,
       tasks: state.tasks.map((t) =>
         t.id === taskId
-          ? { ...t, completed: false, approval: undefined, pendingPoints: 0, earnedEnergy: 0, wasRejected: true, rejectReason }
+          ? { ...t, completed: false, completedDate: "", approval: undefined, pendingPoints: 0, earnedEnergy: 0, wasRejected: true, rejectReason }
           : t
       ),
       stats: nextStats,
@@ -455,6 +457,7 @@ export function uncompleteTask(state, taskId) {
       ? {
           ...t,
           completed: false,
+          completedDate: "",
           approval: undefined,
           pendingPoints: 0,
           earnedPoints: 0,
@@ -856,6 +859,7 @@ export function resetDailyTasks(state, rng = Math.random, closingDate = "", newD
       ...remainingTasks.map((t) => ({
         ...clearRescue(t), // B1.2: gỡ cờ dời/nhờ tạm thời (giữ deferCount tích luỹ)
         completed: false,
+        completedDate: "",
         approval: undefined,
         pendingPoints: 0,
         earnedPoints: 0,

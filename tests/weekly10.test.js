@@ -167,16 +167,19 @@ describe("B03 — Stamp Card Lifecycle", () => {
     expect(switched.result.success).toBe(true);
     expect(switched.state.weekly10.stampCard).toEqual(s.weekly10.stampCard);
 
-    // Hoàn thành thẻ 20/20 và trao quà về 0 ô → mở khóa đổi mục tiêu và tên quà mới
+    // Hoàn thành thẻ 20/20 và trao quà về 0 ô → chốt tuần xong mở khóa đổi mục tiêu và tên quà mới
     let readyState = makeState();
     readyState.weekly10.stampCard = { icon: "📚", title: "Truyện mới", filled: 20, target: 20, readyToClaim: true };
     readyState = claimWeekly10StampCard(readyState, { actor: "parent", eventId: "cl_unlock" }, SUN).state;
+    readyState = settleWeekly10(readyState, { actor: "parent", eventId: "st_unlock" }, SUN).state;
+    readyState.weekly10.stampCard = { icon: "📚", title: "Truyện mới", filled: 0, target: 20, readyToClaim: false };
     const afterClaim = updateWeekly10Config(
       readyState,
       { actor: "parent", patch: { stampTarget: 30, stampTitle: "Bộ Lego mới", stampIcon: "🧱" } },
       SUN
     );
     expect(afterClaim.result.success).toBe(true);
+    expect(afterClaim.result.deferredToNextWeek).toBe(false);
     expect(afterClaim.state.weekly10.stampCard).toMatchObject({
       icon: "🧱",
       title: "Bộ Lego mới",
@@ -199,7 +202,12 @@ describe("B04 — Violation, Familiarization (R03), Repair (R07) & Undo (R05)", 
     expect(r1.state.weekly10.shares).toBe(10);
     expect(r1.state.weekly10.rules.find((r) => r.id === newRule.id).familiarized).toBe(true);
 
-    const r2 = recordWeekly10Violation(r1.state, { ruleId: newRule.id, actor: "parent", eventId: "v2" }, MON);
+    // P1-02 / R05: Bấm trùng cùng quy ước trong vòng 10 giây (dù eventId khác) → chặn DUPLICATE_VIOLATION_COOLDOWN
+    const tooSoon = recordWeekly10Violation(r1.state, { ruleId: newRule.id, actor: "parent", eventId: "v_dup_fast" }, new Date(MON.getTime() + 5000));
+    expect(tooSoon.result.success).toBe(false);
+    expect(tooSoon.result.error).toBe("DUPLICATE_VIOLATION_COOLDOWN");
+
+    const r2 = recordWeekly10Violation(r1.state, { ruleId: newRule.id, actor: "parent", eventId: "v2" }, new Date(MON.getTime() + 15000));
     expect(r2.result.success).toBe(true);
     expect(r2.result.kind).toBe("deducted");
     expect(r2.state.weekly10.shares).toBe(9);
@@ -222,9 +230,9 @@ describe("B04 — Violation, Familiarization (R03), Repair (R07) & Undo (R05)", 
     let s = makeState();
     const activeRule = s.weekly10.rules.find((r) => r.familiarized);
 
-    // Thứ 2 vi phạm 2 lần → 8/10
+    // Thứ 2 vi phạm 2 lần (cách nhau >10s) → 8/10
     s = recordWeekly10Violation(s, { ruleId: activeRule.id, actor: "parent", eventId: "m1" }, MON).state;
-    s = recordWeekly10Violation(s, { ruleId: activeRule.id, actor: "parent", eventId: "m2" }, MON).state;
+    s = recordWeekly10Violation(s, { ruleId: activeRule.id, actor: "parent", eventId: "m2" }, new Date(MON.getTime() + 20000)).state;
     expect(s.weekly10.shares).toBe(8);
     const [slip1, slip2] = s.weekly10.openSlips;
 
@@ -279,31 +287,48 @@ describe("B04 — Violation, Familiarization (R03), Repair (R07) & Undo (R05)", 
 });
 
 describe("B02 & B05 — Roll tuần vắng mặt, Growth (R10) & Corrupt Normalization", () => {
-  test("Không mở app trong 3 tuần → không sinh thưởng hồi tố, reset 10/10, giữ familiarized & independentDays", () => {
+  test("Không mở app trong 3 tuần → không sinh thưởng hồi tố cho các tuần vắng mặt, nhưng bảo toàn quyền chốt tuần đã tham gia (P1-01)", () => {
     let s = makeState();
     const newRule = s.weekly10.rules.find((r) => !r.familiarized);
     s = recordWeekly10Violation(s, { ruleId: newRule.id, actor: "parent", eventId: "f1" }, MON).state;
-    s.weekly10.shares = 6;
+    s.weekly10.shares = 9;
     s.weekly10.independentDays = 15;
     s.weekly10.stampCard.filled = 4;
 
+    // Missed Sunday + vắng 3 tuần: không tự cộng thưởng, bảo toàn 2026-W50 (9/10) vào unsettledPreviousWeek
     const rolled = ensureWeekly10Week(s, THREE_WEEKS_LATER);
     expect(rolled.weekly10.weekKey).toBe("2026-W53");
     expect(rolled.weekly10.shares).toBe(10);
     expect(rolled.weekly10.settled).toBe(false);
     expect(rolled.weekly10.stampCard.filled).toBe(4); // KHÔNG tự cộng thưởng 3 tuần vắng mặt
+    expect(rolled.weekly10.unsettledPreviousWeek).toMatchObject({ weekKey: "2026-W50", shares: 9 });
     expect(rolled.weekly10.independentDays).toBe(15);
     expect(rolled.weekly10.rules.find((r) => r.id === newRule.id).familiarized).toBe(true);
+
+    // Chốt bù tuần đã tham gia (2026-W50, 9/10) → cộng 9 ô (4 + 9 = 13), KHÔNG ảnh hưởng tuần hiện tại W53
+    const settledPrev = settleWeekly10(rolled, { actor: "parent", eventId: "sp1", target: "previous" }, THREE_WEEKS_LATER);
+    expect(settledPrev.result.success).toBe(true);
+    expect(settledPrev.state.weekly10.stampCard.filled).toBe(13);
+    expect(settledPrev.state.weekly10.unsettledPreviousWeek).toBeNull();
+    expect(settledPrev.state.weekly10.settled).toBe(false);
+    expect(settledPrev.state.weekly10.settledWeekKeys).toEqual(["2026-W50"]);
   });
 
-  test("R10/B05: Ngày không có việc không tăng independentDays; hoàn thành đủ việc hôm nay tăng đúng 1 lần; vi phạm không trừ", () => {
+  test("R10/B05/P1-03: Chỉ tăng independentDays khi completedDate trùng hôm nay theo giờ VN; từ chối task hoàn thành từ hôm qua", () => {
     const s = makeState();
     const emptyDay = recordIndependentDay(s, [], MON);
     expect(emptyDay.weekly10.independentDays).toBe(0);
 
-    const tasks = [
-      { id: "a", enabled: true, completed: true, schedule: { type: "daily" } },
+    // Task hoàn thành từ hôm qua (2026-12-06) hoặc không có completedDate → KHÔNG tính cho MON (2026-12-07)
+    const staleTasks = [
+      { id: "a", enabled: true, completed: true, completedDate: "2026-12-06", schedule: { type: "daily" } },
       { id: "b", enabled: true, completed: true, schedule: { type: "weekdays" } },
+    ];
+    expect(recordIndependentDay(s, staleTasks, MON).weekly10.independentDays).toBe(0);
+
+    const tasks = [
+      { id: "a", enabled: true, completed: true, completedDate: "2026-12-07", schedule: { type: "daily" } },
+      { id: "b", enabled: true, completed: true, completedDate: "2026-12-07", schedule: { type: "weekdays" } },
     ];
     const done1 = recordIndependentDay(s, tasks, MON);
     expect(done1.weekly10.independentDays).toBe(1);
@@ -324,7 +349,7 @@ describe("B02 & B05 — Roll tuần vắng mặt, Growth (R10) & Corrupt Normali
     expect(corrupted.shares).toBe(0); // Fail-closed, không tự reset thành 10
   });
 
-  test("P1-01 & P1-02: Chặn chốt sớm trước Chủ Nhật, chặn mở tuần sớm, tự defer đổi ngân sách giữa tuần và giữ trọn >52 tuần lịch sử", () => {
+  test("P1-01 & P1-02: Chặn chốt sớm trước Chủ Nhật, khóa R08 theo chu kỳ tuần (cả stampCard khi filled=0 & revision=0), sửa/hủy pendingConfig và giữ trọn >52 tuần", () => {
     // 1. Chặn chốt sớm Thứ 2 / Thứ 3
     const early = makeState();
     expect(settleWeekly10(early, { actor: "parent", eventId: "early1" }, TUE).result.error).toBe(
@@ -336,19 +361,40 @@ describe("B02 & B05 — Roll tuần vắng mặt, Growth (R10) & Corrupt Normali
     expect(startNewWeekly10Week(settledSun, { actor: "parent" }, SUN).result.error).toBe("WEEK_NOT_ENDED_YET");
     expect(startNewWeekly10Week(settledSun, { actor: "parent" }, NEXT_MON).result.success).toBe(true);
 
-    // 3. R08: Đổi ngân sách khi tuần đang chạy (revision > 0) → tự động hẹn áp dụng từ tuần sau
-    let activeWeek = makeState();
-    activeWeek.weekly10.revision = 2;
-    const cfg = updateWeekly10Config(activeWeek, { actor: "parent", patch: { rewardMode: "money", moneyMaxVnd: 100000 } }, TUE);
-    expect(cfg.result.success).toBe(true);
-    expect(cfg.result.deferredToNextWeek).toBe(true);
-    expect(cfg.state.weekly10.rewardMode).toBe("stamp_card"); // giữ nguyên tuần hiện tại
-    expect(cfg.state.weekly10.pendingConfig).toMatchObject({ rewardMode: "money", moneyMaxVnd: 100000 });
+    // 3. R08: Ngay cả khi revision=0 và filled=0, đổi stampCard hoặc ngân sách giữa tuần đều defer sang pendingConfig
+    const freshWeek = makeState(); // revision = 0, filled = 0, settled = false
+    const cfgCard = updateWeekly10Config(
+      freshWeek,
+      { actor: "parent", patch: { stampTarget: 30, stampTitle: "Xe đạp mới", rewardMode: "money", moneyMaxVnd: 100000 } },
+      TUE
+    );
+    expect(cfgCard.result.success).toBe(true);
+    expect(cfgCard.result.deferredToNextWeek).toBe(true);
+    expect(cfgCard.state.weekly10.rewardMode).toBe("stamp_card"); // tuần hiện tại giữ nguyên
+    expect(cfgCard.state.weekly10.stampCard.target).toBe(20); // tuần hiện tại giữ nguyên
+    expect(cfgCard.state.weekly10.pendingConfig).toMatchObject({
+      rewardMode: "money",
+      moneyMaxVnd: 100000,
+      stampTarget: 30,
+      stampTitle: "Xe đạp mới",
+    });
 
-    // Sang tuần sau mới áp dụng pendingConfig
-    const nextW = ensureWeekly10Week(cfg.state, NEXT_MON);
+    // Hỗ trợ hủy pendingConfig trước khi có hiệu lực
+    const canceled = updateWeekly10Config(cfgCard.state, { actor: "parent", patch: { clearPendingConfig: true } }, WED);
+    expect(canceled.result.success).toBe(true);
+    expect(canceled.state.weekly10.pendingConfig).toBeNull();
+
+    // Đặt lại pendingConfig và kiểm chứng áp dụng trọn vẹn khi sang tuần sau
+    const reScheduled = updateWeekly10Config(
+      canceled.state,
+      { actor: "parent", patch: { rewardMode: "money", moneyMaxVnd: 80000, stampTarget: 10, stampTitle: "Đi ăn kem" } },
+      WED
+    ).state;
+    const nextW = ensureWeekly10Week(reScheduled, NEXT_MON);
     expect(nextW.weekly10.rewardMode).toBe("money");
-    expect(nextW.weekly10.moneyMaxVnd).toBe(100000);
+    expect(nextW.weekly10.moneyMaxVnd).toBe(80000);
+    expect(nextW.weekly10.stampCard.target).toBe(10);
+    expect(nextW.weekly10.stampCard.title).toBe("Đi ăn kem");
     expect(nextW.weekly10.pendingConfig).toBeNull();
 
     // 4. P1-02: Giữ trọn lịch sử >52 tuần (tuần thứ 53 không bị cắt)

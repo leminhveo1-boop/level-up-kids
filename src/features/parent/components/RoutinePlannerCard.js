@@ -175,7 +175,11 @@ export default function RoutinePlannerCard({ showFlash }) {
     });
     if (r?.success) {
       setCustomStampTitle(preset.title);
-      showFlash(`Đã chọn Thẻ Quà: ${preset.icon} ${preset.title} (${preset.target} ô).`);
+      showFlash(
+        r.deferredToNextWeek
+          ? `Đã hẹn đổi Thẻ Quà sang ${preset.icon} ${preset.title} (${preset.target} ô) từ Thứ 2 tuần sau (R08).`
+          : `Đã chọn Thẻ Quà: ${preset.icon} ${preset.title} (${preset.target} ô).`
+      );
     } else if (r?.error === "STAMP_CARD_LOCKED_IN_PROGRESS" || r?.error === "TARGET_BELOW_FILLED") {
       showFlash(`Thẻ đang tích (${weekly10.stampCard.filled}/${weekly10.stampCard.target} ô) — giữ nguyên cam kết cho tới khi hoàn thành thẻ.`);
     }
@@ -185,10 +189,20 @@ export default function RoutinePlannerCard({ showFlash }) {
     const trimmed = customStampTitle.trim();
     if (!trimmed) return;
     const r = await updateWeekly10Config({ stampTitle: trimmed });
-    if (r?.success) showFlash("Đã đổi tên phần quà trên Thẻ Tích Ô.");
-    else if (r?.error === "STAMP_CARD_LOCKED_IN_PROGRESS") {
+    if (r?.success) {
+      showFlash(
+        r.deferredToNextWeek
+          ? `Đã hẹn đổi tên quà sang "${trimmed}" từ Thứ 2 tuần sau (R08).`
+          : "Đã đổi tên phần quà trên Thẻ Tích Ô."
+      );
+    } else if (r?.error === "STAMP_CARD_LOCKED_IN_PROGRESS") {
       showFlash("Thẻ đang tích ô — khóa đổi tên quà để giữ lời hứa với con.");
     }
+  };
+
+  const handleCancelPendingConfig = async () => {
+    const r = await updateWeekly10Config({ clearPendingConfig: true });
+    if (r?.success) showFlash("Đã hủy lịch đổi cấu hình tuần sau — giữ nguyên cấu hình hiện tại.");
   };
 
   const handleAddRule = async (e) => {
@@ -390,9 +404,16 @@ export default function RoutinePlannerCard({ showFlash }) {
           )}
 
           {weekly10.pendingConfig && (
-            <p className="text-[11px] font-semibold text-forest-dark bg-forest-light/20 border border-forest/25 rounded-xl px-3 py-2">
-              Đã hẹn cấu hình mới cho Thứ 2 tuần sau (giữ nguyên cam kết tuần hiện tại theo R08).
-            </p>
+            <div className="flex items-center justify-between gap-2 text-[11px] font-semibold text-forest-dark bg-forest-light/20 border border-forest/25 rounded-xl px-3 py-2">
+              <span>Đã hẹn cấu hình mới cho Thứ 2 tuần sau (giữ nguyên cam kết tuần hiện tại theo R08).</span>
+              <button
+                type="button"
+                onClick={handleCancelPendingConfig}
+                className="flex-shrink-0 text-[11px] font-bold text-gray-600 underline"
+              >
+                Hủy hẹn
+              </button>
+            </div>
           )}
 
           <Collapsible

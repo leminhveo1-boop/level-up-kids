@@ -32,7 +32,7 @@ import * as journeySystem from "@/lib/game/journeys";
 import { applyOnboardingSetup as applyOnboardingSetupPure } from "@/lib/game/onboarding";
 import { generateTimetableTasks } from "@/lib/game/timetable";
 import * as weekly10System from "@/lib/game/weekly10";
-import { dispatchWeekly10Action } from "@/lib/game/weekly10Persistence";
+import { dispatchWeekly10Action, mergeCommittedWeekly10State } from "@/lib/game/weekly10Persistence";
 import { buildPresetTasks, buildTimetableRoutineTasks, normalizeSchedule } from "@/lib/game/routine";
 import { deliverGiftToSibling } from "@/lib/siblingGift";
 import { playSound } from "@/lib/sound";
@@ -53,9 +53,13 @@ export function GameProvider({ children }) {
   const [isLoaded, setIsLoaded] = useState(false);
   const syncTimerRef = useRef(null);
   const loadedChildRef = useRef(null);
+  const activeChildIdRef = useRef(activeChildId); // P0-01: guard against cross-child RPC overwrite
+  const sessionGenRef = useRef(0); // P0-01: incremented on every child profile switch
   const lastSavedAtRef = useRef(0); // realtime echo guard
   const stateRef = useRef(null);
   const parentSessionPinRef = useRef(""); // P0-02: memory-only PIN for authenticated parent RPCs (never persisted)
+
+  activeChildIdRef.current = activeChildId;
 
   useEffect(() => {
     stateRef.current = state;
@@ -70,12 +74,16 @@ export function GameProvider({ children }) {
     if (!authLoaded) return;
 
     if (!activeChildId) {
+      sessionGenRef.current += 1;
       setState(null);
       loadedChildRef.current = null;
       setIsLoaded(true);
       return;
     }
     if (loadedChildRef.current === activeChildId) return;
+
+    sessionGenRef.current += 1;
+    const loadGen = sessionGenRef.current;
 
     // Demo mode: pre-built showcase state, never read from storage
     if (activeChildId === DEMO_CHILD_ID) {
@@ -163,13 +171,15 @@ export function GameProvider({ children }) {
           prevState: nextState,
           eventId: `ensure_${Date.now()}`,
         });
+        if (cancelled || activeChildIdRef.current !== activeChildId || sessionGenRef.current !== loadGen) return;
         if (ensured.result?.success || ensured.syncedFromServer) {
-          nextState = ensured.state;
+          nextState = { ...nextState, weekly10: ensured.state.weekly10 };
         }
       } else {
         nextState = weekly10System.ensureWeekly10Week(nextState);
       }
 
+      if (cancelled || activeChildIdRef.current !== activeChildId || sessionGenRef.current !== loadGen) return;
       loadedChildRef.current = activeChildId;
       setState(nextState);
       setIsLoaded(true);
@@ -184,25 +194,31 @@ export function GameProvider({ children }) {
   // ---------------- SAVE (localStorage immediate + cloud debounced) ----------------
   useEffect(() => {
     if (!isLoaded || !state || !activeChildId) return;
+    if (loadedChildRef.current !== activeChildId) return; // P0-01: never persist previous child's state into new childId
     if (activeChildId === DEMO_CHILD_ID) return; // demo is never persisted
+
+    const reqChildId = activeChildId;
+    const reqGen = sessionGenRef.current;
 
     const toSave = { ...state, savedAt: Date.now() };
     lastSavedAtRef.current = toSave.savedAt;
     try {
-      localStorage.setItem(stateKeyFor(activeChildId), JSON.stringify(toSave));
+      localStorage.setItem(stateKeyFor(reqChildId), JSON.stringify(toSave));
     } catch {
       /* storage full/unavailable — cloud sync still covers persistence */
     }
 
-    if (cloudEnabled && supabase && user && !String(activeChildId).startsWith("local_")) {
+    if (cloudEnabled && supabase && user && !String(reqChildId).startsWith("local_")) {
       clearTimeout(syncTimerRef.current);
       syncTimerRef.current = setTimeout(() => {
+        if (activeChildIdRef.current !== reqChildId || sessionGenRef.current !== reqGen) return;
         supabase
           .from("game_states")
-          .upsert({ child_id: activeChildId, state: toSave, updated_at: new Date().toISOString() })
+          .upsert({ child_id: reqChildId, state: toSave, updated_at: new Date().toISOString() })
           .then(async ({ error }) => {
             if (error) return;
-            // P0-02 + P1-02: sau khi tasks đã đồng bộ lên DB, để server tự xác minh & ghi nhận independentDays
+            if (activeChildIdRef.current !== reqChildId || sessionGenRef.current !== reqGen) return;
+            // P0-02 + P1-02 + P1-03: sau khi tasks đã đồng bộ lên DB, để server tự xác minh ngày VN & ghi nhận independentDays
             const cur = stateRef.current;
             if (!cur) return;
             const today = weekly10System.vnDateKey(new Date());
@@ -212,14 +228,21 @@ export function GameProvider({ children }) {
             const res = await dispatchWeekly10Action({
               supabase,
               isCloudChild: true,
-              childId: activeChildId,
+              childId: reqChildId,
               action: "record_independent_day",
               prevState: cur,
               eventId: `ind_${today}`,
             });
-            if (res.result?.success && !res.result?.noop) {
-              setState(res.state);
-              stateRef.current = res.state;
+            if (activeChildIdRef.current !== reqChildId || sessionGenRef.current !== reqGen) return;
+            if ((res.result?.success && !res.result?.noop) || res.syncedFromServer) {
+              setState((latest) =>
+                mergeCommittedWeekly10State(latest, res.state.weekly10, {
+                  expectedChildId: reqChildId,
+                  currentChildId: activeChildIdRef.current,
+                  expectedGen: reqGen,
+                  currentGen: sessionGenRef.current,
+                })
+              );
             }
           });
       }, CLOUD_SYNC_DEBOUNCE_MS);
@@ -245,7 +268,17 @@ export function GameProvider({ children }) {
           // ignore our own echo & anything not strictly newer than our last write
           if ((remote.savedAt || 0) <= lastSavedAtRef.current) return;
           lastSavedAtRef.current = remote.savedAt || Date.now();
-          setState((prev) => (prev ? migrateState(remote) : prev));
+          setState((prev) => {
+            if (!prev) return prev;
+            const migrated = migrateState(remote);
+            // P0-01: never accept an older weekly10 revision from stale realtime events
+            const prevRev = prev.weekly10?.revision ?? -1;
+            const remoteRev = migrated.weekly10?.revision ?? 0;
+            if (remoteRev < prevRev) {
+              return { ...migrated, weekly10: prev.weekly10 };
+            }
+            return migrated;
+          });
         }
       )
       .subscribe();
@@ -284,10 +317,10 @@ export function GameProvider({ children }) {
     return () => clearInterval(interval);
   }, [state?.isTimerActive, state?.timerEndTime]);
 
-  // ---------------- Automatic daily reset ----------------
+  // ---------------- Automatic daily reset (P1-03: unified Asia/Ho_Chi_Minh dateKey) ----------------
   useEffect(() => {
     if (!isLoaded || !state) return;
-    const todayStr = new Date().toLocaleDateString("vi-VN");
+    const todayStr = weekly10System.vnDateKey(new Date());
     if (state.lastResetDate && state.lastResetDate !== todayStr) {
       setState((prev) => ({
         // newDate = new Date() (ngày mới) → nguồn "thứ hôm nay" cho nhiệm vụ Thời khóa biểu
@@ -773,6 +806,31 @@ export function GameProvider({ children }) {
   const makeUniqueId = (prefix) =>
     `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
 
+  // P1-03: Đồng bộ cấu hình danh sách bổn phận do Bố Mẹ thiết lập lên server qua PIN-gated RPC
+  const syncParentTasksToServer = useCallback(
+    (nextTasks, extra = {}) => {
+      if (!isCloudChild || !supabase || !activeChildId || !parentSessionPinRef.current) return;
+      const reqChildId = activeChildId;
+      const reqGen = sessionGenRef.current;
+      dispatchWeekly10Action({
+        supabase,
+        isCloudChild: true,
+        childId: reqChildId,
+        action: "sync_parent_tasks",
+        payload: { tasks: nextTasks, ...extra },
+        parentPin: parentSessionPinRef.current,
+        prevState: stateRef.current,
+        eventId: makeUniqueId("ptasks"),
+      }).then((res) => {
+        if (activeChildIdRef.current !== reqChildId || sessionGenRef.current !== reqGen) return;
+        if (res.result?.error === "UNAUTHORIZED_PARENT_PIN") {
+          parentSessionPinRef.current = "";
+        }
+      });
+    },
+    [isCloudChild, supabase, activeChildId]
+  );
+
   const addCustomTask = useCallback(
     (
       title,
@@ -786,6 +844,7 @@ export function GameProvider({ children }) {
       coinReward = 0,
       routineOpts = {}
     ) => {
+      let updatedTasks = null;
       setState((prev) => {
         if (!prev) return prev;
         const newTask = {
@@ -796,6 +855,7 @@ export function GameProvider({ children }) {
           energy: parseInt(energyVal) || 15,
           category,
           completed: false,
+          completedDate: "",
           statKey: CUSTOM_TASK_STAT_KEY_MAP[category] || "discipline",
           statVal: 2,
           custom: true,
@@ -809,38 +869,59 @@ export function GameProvider({ children }) {
           schedule: normalizeSchedule(routineOpts?.schedule),
           enabled: routineOpts?.enabled !== false,
         };
-        return { ...prev, tasks: [...prev.tasks, newTask] };
+        updatedTasks = [...prev.tasks, newTask];
+        return { ...prev, tasks: updatedTasks };
       });
+      if (updatedTasks) syncParentTasksToServer(updatedTasks);
       return { success: true };
     },
-    []
+    [syncParentTasksToServer]
   );
 
-  const deleteTask = useCallback((id) => {
-    setState((prev) => (prev ? { ...prev, tasks: prev.tasks.filter((t) => t.id !== id) } : prev));
-    return { success: true };
-  }, []);
+  const deleteTask = useCallback(
+    (id) => {
+      let updatedTasks = null;
+      setState((prev) => {
+        if (!prev) return prev;
+        updatedTasks = prev.tasks.filter((t) => t.id !== id);
+        return { ...prev, tasks: updatedTasks };
+      });
+      if (updatedTasks) syncParentTasksToServer(updatedTasks);
+      return { success: true };
+    },
+    [syncParentTasksToServer]
+  );
 
   /** #2 UX: phụ huynh sửa gợi ý — đổi nội dung/điểm/loại 1 nhiệm vụ đã có (immutable). */
-  const updateTask = useCallback((id, patch) => {
-    setState((prev) =>
-      prev
-        ? { ...prev, tasks: prev.tasks.map((t) => (t.id === id ? applyTaskEdit(t, patch, CUSTOM_TASK_STAT_KEY_MAP) : t)) }
-        : prev
-    );
-    return { success: true };
-  }, []);
+  const updateTask = useCallback(
+    (id, patch) => {
+      let updatedTasks = null;
+      setState((prev) => {
+        if (!prev) return prev;
+        updatedTasks = prev.tasks.map((t) => (t.id === id ? applyTaskEdit(t, patch, CUSTOM_TASK_STAT_KEY_MAP) : t));
+        return { ...prev, tasks: updatedTasks };
+      });
+      if (updatedTasks) syncParentTasksToServer(updatedTasks);
+      return { success: true };
+    },
+    [syncParentTasksToServer]
+  );
 
   /** Pha E §4.5: áp gợi ý auto-chia quỹ — gán coinReward cho từng task (immutable). */
-  const applyAllowanceSplit = useCallback((splits) => {
-    const byId = new Map((splits || []).map((s) => [s.id, Math.max(0, parseInt(s.coinReward) || 0)]));
-    setState((prev) =>
-      prev
-        ? { ...prev, tasks: prev.tasks.map((t) => (byId.has(t.id) ? { ...t, coinReward: byId.get(t.id) } : t)) }
-        : prev
-    );
-    return { success: true };
-  }, []);
+  const applyAllowanceSplit = useCallback(
+    (splits) => {
+      const byId = new Map((splits || []).map((s) => [s.id, Math.max(0, parseInt(s.coinReward) || 0)]));
+      let updatedTasks = null;
+      setState((prev) => {
+        if (!prev) return prev;
+        updatedTasks = prev.tasks.map((t) => (byId.has(t.id) ? { ...t, coinReward: byId.get(t.id) } : t));
+        return { ...prev, tasks: updatedTasks };
+      });
+      if (updatedTasks) syncParentTasksToServer(updatedTasks);
+      return { success: true };
+    },
+    [syncParentTasksToServer]
+  );
 
   /** D4: create a smaller version of a task the child keeps missing (Fogg tiny-habit). */
   const splitTask = useCallback((id) => {
@@ -921,15 +1002,18 @@ export function GameProvider({ children }) {
 
   // ---------------- P1 PA3: Weekly 10 + 1 Thẻ Tích Ô + Routine Planner ----------------
   // P0-01 + P0-02: Server-Authoritative Action RPC `weekly10_dispatch` cho TẤT CẢ mutations (cloud)
+  // Guard chống cross-child overwrite: kiểm tra childId + sessionGen và chỉ merge weekly10 bằng functional updater.
   const runWeekly10Action = useCallback(
     async (action, payload, eventPrefix, localMutateFn, onSuccessSound = null, onConfetti = null) => {
       const prev = stateRef.current;
       if (!prev) return { success: false, error: "NO_STATE" };
+      const reqChildId = activeChildId;
+      const reqGen = sessionGenRef.current;
       const eventId = makeUniqueId(eventPrefix);
       const committed = await dispatchWeekly10Action({
         supabase,
         isCloudChild,
-        childId: activeChildId,
+        childId: reqChildId,
         action,
         payload,
         parentPin: parentSessionPinRef.current,
@@ -937,9 +1021,21 @@ export function GameProvider({ children }) {
         eventId,
         localMutateFn: (st, now) => localMutateFn(st, eventId, now),
       });
+      if (activeChildIdRef.current !== reqChildId || sessionGenRef.current !== reqGen) {
+        return { success: false, error: "STALE_CHILD_SESSION" };
+      }
       if (committed.result?.success || committed.syncedFromServer) {
-        setState(committed.state);
-        stateRef.current = committed.state;
+        const nextW10 = committed.state?.weekly10;
+        if (nextW10) {
+          setState((latest) =>
+            mergeCommittedWeekly10State(latest, nextW10, {
+              expectedChildId: reqChildId,
+              currentChildId: activeChildIdRef.current,
+              expectedGen: reqGen,
+              currentGen: sessionGenRef.current,
+            })
+          );
+        }
       }
       if (committed.result?.error === "UNAUTHORIZED_PARENT_PIN") {
         parentSessionPinRef.current = "";
@@ -1015,12 +1111,12 @@ export function GameProvider({ children }) {
   );
 
   const settleWeekly10 = useCallback(
-    () =>
+    (opts = {}) =>
       runWeekly10Action(
         "settle_week",
-        {},
+        opts && typeof opts === "object" ? opts : {},
         "w10s",
-        (prev, eventId, now) => weekly10System.settleWeekly10(prev, { actor: "parent", eventId }, now),
+        (prev, eventId, now) => weekly10System.settleWeekly10(prev, { ...(opts || {}), actor: "parent", eventId }, now),
         "reward",
         () => fireConfetti({ particleCount: 70, spread: 60, colors: ["#2E7D32", "#E8A13A"] })
       ),
@@ -1056,28 +1152,40 @@ export function GameProvider({ children }) {
     [runWeekly10Action]
   );
 
-  const applyRoutinePreset = useCallback((presetId) => {
-    const built = buildPresetTasks(presetId, makeUniqueId("rp"));
-    if (built.length === 0) return { success: false };
-    setState((prev) => {
-      if (!prev) return prev;
-      // Giữ lại task đang chạy thuộc Lộ trình (journeyId) nếu có; thay các việc thói quen hằng ngày bằng mẫu mới
-      const journeyTasks = (prev.tasks || []).filter((t) => Boolean(t.journeyId));
-      return { ...prev, tasks: [...built, ...journeyTasks] };
-    });
-    return { success: true, count: built.length };
-  }, []);
+  const applyRoutinePreset = useCallback(
+    (presetId) => {
+      const built = buildPresetTasks(presetId, makeUniqueId("rp"));
+      if (built.length === 0) return { success: false };
+      let updatedTasks = null;
+      setState((prev) => {
+        if (!prev) return prev;
+        // Giữ lại task đang chạy thuộc Lộ trình (journeyId) nếu có; thay các việc thói quen hằng ngày bằng mẫu mới
+        const journeyTasks = (prev.tasks || []).filter((t) => Boolean(t.journeyId));
+        updatedTasks = [...built, ...journeyTasks];
+        return { ...prev, tasks: updatedTasks };
+      });
+      if (updatedTasks) syncParentTasksToServer(updatedTasks);
+      return { success: true, count: built.length };
+    },
+    [syncParentTasksToServer]
+  );
 
-  const importTimetableRoutine = useCallback((text, mode = "split") => {
-    const built = buildTimetableRoutineTasks(text, mode);
-    if (!built.success) return built;
-    setState((prev) => {
-      if (!prev) return prev;
-      const kept = (prev.tasks || []).filter((t) => t.source !== "timetable_routine" && t.source !== "timetable");
-      return { ...prev, timetable: built.timetable, tasks: [...kept, ...built.tasks] };
-    });
-    return { success: true, count: built.tasks.length };
-  }, []);
+  const importTimetableRoutine = useCallback(
+    (text, mode = "split") => {
+      const built = buildTimetableRoutineTasks(text, mode);
+      if (!built.success) return built;
+      let updatedTasks = null;
+      setState((prev) => {
+        if (!prev) return prev;
+        const kept = (prev.tasks || []).filter((t) => t.source !== "timetable_routine" && t.source !== "timetable");
+        updatedTasks = [...kept, ...built.tasks];
+        return { ...prev, timetable: built.timetable, tasks: updatedTasks };
+      });
+      if (updatedTasks) syncParentTasksToServer(updatedTasks, { timetable: built.timetable });
+      return { success: true, count: built.tasks.length };
+    },
+    [syncParentTasksToServer]
+  );
 
   const saveCoPlan = useCallback((patch) => {
     setState((prev) => {
@@ -1123,18 +1231,24 @@ export function GameProvider({ children }) {
 
   // ---------------- 📅 Thời khóa biểu (thời khóa biểu → tự sinh nhiệm vụ học) ----------------
   /** Đặt/sửa TKB + làm mới NGAY nhiệm vụ học của hôm nay (không đợi sang ngày). */
-  const setTimetable = useCallback((timetable) => {
-    setState((prev) => {
-      if (!prev) return prev;
-      const others = (prev.tasks || []).filter((t) => t.source !== "timetable");
-      return {
-        ...prev,
-        timetable,
-        tasks: [...others, ...generateTimetableTasks(timetable, new Date())],
-      };
-    });
-    return { success: true };
-  }, []);
+  const setTimetable = useCallback(
+    (timetable) => {
+      let updatedTasks = null;
+      setState((prev) => {
+        if (!prev) return prev;
+        const others = (prev.tasks || []).filter((t) => t.source !== "timetable");
+        updatedTasks = [...others, ...generateTimetableTasks(timetable, new Date())];
+        return {
+          ...prev,
+          timetable,
+          tasks: updatedTasks,
+        };
+      });
+      if (updatedTasks) syncParentTasksToServer(updatedTasks, { timetable });
+      return { success: true };
+    },
+    [syncParentTasksToServer]
+  );
 
   // ---------------- B-lite: Lộ Trình (hành trình thói quen 3 tuần) ----------------
   const startJourney = useCallback((journeyId) => {
