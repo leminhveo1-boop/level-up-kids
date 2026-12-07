@@ -30,15 +30,17 @@ export default function Weekly10Card() {
   const recoveredToday = weekly10.lastRecoveredDate === today;
   const payoutText = formatPayout(weekly10);
 
-  const handleSubmitRepair = (slipId) => {
-    const r = requestWeekly10Repair(slipId);
+  const handleSubmitRepair = async (slipId) => {
+    const r = await requestWeekly10Repair(slipId);
     setShowRepairSheet(false);
-    if (r.success) {
+    if (r?.success) {
       setFeedback("Đã gửi báo sửa sai sang Phòng Bố Mẹ rồi nhé!");
-    } else if (r.error === "SAME_DAY_REPAIR_BLOCKED") {
+    } else if (r?.error === "SAME_DAY_REPAIR_BLOCKED") {
       setFeedback("Ngày mai con làm đúng quy ước là lấy lại được +1 phần nhé!");
-    } else if (r.error === "DAILY_RECOVERY_LIMIT") {
+    } else if (r?.error === "DAILY_RECOVERY_LIMIT") {
       setFeedback("Hôm nay con đã lấy lại 1 phần rồi — ngày mai tiếp tục giữ tốt nhé!");
+    } else if (r?.error === "CONFLICT_STALE_REVISION") {
+      setFeedback("Dữ liệu vừa được cập nhật mới — con xem lại rồi bấm lại nhé!");
     }
     setTimeout(() => setFeedback(""), 4000);
   };

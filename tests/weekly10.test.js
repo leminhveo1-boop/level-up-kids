@@ -118,7 +118,7 @@ describe("B03 — Stamp Card Lifecycle", () => {
   test("Thẻ đã đầy (readyToClaim=true), chốt thêm tuần mới → không cộng thêm, không tự mở thẻ mới", () => {
     const s = makeState();
     s.weekly10.rewardMode = "stamp_card";
-    s.weekly10.weekKey = "2026-W51";
+    s.weekly10.weekKey = "2026-W50"; // tuần đã kết thúc khi gọi vào NEXT_MON (2026-W51)
     s.weekly10.shares = 9;
     s.weekly10.stampCard = { icon: "📚", title: "Truyện mới", filled: 20, target: 20, readyToClaim: true };
 
@@ -322,5 +322,40 @@ describe("B02 & B05 — Roll tuần vắng mặt, Growth (R10) & Corrupt Normali
 
     const corrupted = normalizeWeekly10({ weekKey: "2026-W50", shares: "NaN_CORRUPT" }, MON);
     expect(corrupted.shares).toBe(0); // Fail-closed, không tự reset thành 10
+  });
+
+  test("P1-01 & P1-02: Chặn chốt sớm trước Chủ Nhật, chặn mở tuần sớm, tự defer đổi ngân sách giữa tuần và giữ trọn >52 tuần lịch sử", () => {
+    // 1. Chặn chốt sớm Thứ 2 / Thứ 3
+    const early = makeState();
+    expect(settleWeekly10(early, { actor: "parent", eventId: "early1" }, TUE).result.error).toBe(
+      "SETTLE_BEFORE_SUNDAY_BLOCKED"
+    );
+
+    // 2. Chặn mở tuần mới khi chưa sang tuần mới
+    const settledSun = settleWeekly10(makeState(), { actor: "parent", eventId: "sun1" }, SUN).state;
+    expect(startNewWeekly10Week(settledSun, { actor: "parent" }, SUN).result.error).toBe("WEEK_NOT_ENDED_YET");
+    expect(startNewWeekly10Week(settledSun, { actor: "parent" }, NEXT_MON).result.success).toBe(true);
+
+    // 3. R08: Đổi ngân sách khi tuần đang chạy (revision > 0) → tự động hẹn áp dụng từ tuần sau
+    let activeWeek = makeState();
+    activeWeek.weekly10.revision = 2;
+    const cfg = updateWeekly10Config(activeWeek, { actor: "parent", patch: { rewardMode: "money", moneyMaxVnd: 100000 } }, TUE);
+    expect(cfg.result.success).toBe(true);
+    expect(cfg.result.deferredToNextWeek).toBe(true);
+    expect(cfg.state.weekly10.rewardMode).toBe("stamp_card"); // giữ nguyên tuần hiện tại
+    expect(cfg.state.weekly10.pendingConfig).toMatchObject({ rewardMode: "money", moneyMaxVnd: 100000 });
+
+    // Sang tuần sau mới áp dụng pendingConfig
+    const nextW = ensureWeekly10Week(cfg.state, NEXT_MON);
+    expect(nextW.weekly10.rewardMode).toBe("money");
+    expect(nextW.weekly10.moneyMaxVnd).toBe(100000);
+    expect(nextW.weekly10.pendingConfig).toBeNull();
+
+    // 4. P1-02: Giữ trọn lịch sử >52 tuần (tuần thứ 53 không bị cắt)
+    const week53 = makeState();
+    week53.weekly10.settledWeekKeys = Array.from({ length: 52 }, (_, i) => `2025-W${String(i + 1).padStart(2, "0")}`);
+    const settled53 = settleWeekly10(week53, { actor: "parent", eventId: "w53" }, SUN);
+    expect(settled53.result.success).toBe(true);
+    expect(settled53.state.weekly10.settledWeekKeys).toHaveLength(53);
   });
 });

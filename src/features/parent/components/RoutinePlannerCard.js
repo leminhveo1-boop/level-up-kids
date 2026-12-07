@@ -122,9 +122,48 @@ export default function RoutinePlannerCard({ showFlash }) {
   const stampLocked = Boolean(weekly10?.stampCard?.filled > 0 || weekly10?.stampCard?.readyToClaim);
 
   const handleRewardMode = async (mode) => {
-    const r = await updateWeekly10Config({ rewardMode: mode });
-    if (r?.success) showFlash("Đã cập nhật loại Quà Tuần 10 phần.");
-    else if (r?.error === "CONFLICT_STALE_REVISION") showFlash("Dữ liệu vừa thay đổi trên thiết bị khác — đã tải bản mới nhất.");
+    const r = await updateWeekly10Config({ rewardMode: mode }, true);
+    if (r?.success) {
+      showFlash(
+        r.deferredToNextWeek
+          ? "Đã hẹn đổi loại Quà Tuần áp dụng từ Thứ 2 tuần sau (R08 — không đổi giữa tuần)."
+          : "Đã cập nhật loại Quà Tuần 10 phần."
+      );
+    } else if (r?.error === "CONFLICT_STALE_REVISION") {
+      showFlash("Dữ liệu vừa thay đổi trên thiết bị khác — đã tải bản mới nhất.");
+    } else if (r?.error === "UNAUTHORIZED_PARENT_PIN") {
+      showFlash("Cần xác thực mã PIN Phòng Bố Mẹ để thay đổi cấu hình.");
+    }
+  };
+
+  const handleMoneyMax = async (amt) => {
+    const r = await updateWeekly10Config({ moneyMaxVnd: amt }, true);
+    if (r?.success) {
+      showFlash(
+        r.deferredToNextWeek
+          ? `Đã hẹn mức ${amt.toLocaleString("vi-VN")}đ/tuần áp dụng từ Thứ 2 tuần sau (R08).`
+          : `Đã đặt quà tuần tối đa ${amt.toLocaleString("vi-VN")}đ.`
+      );
+    } else if (r?.error === "CONFLICT_STALE_REVISION") {
+      showFlash("Dữ liệu vừa thay đổi trên thiết bị khác — đã tải bản mới nhất.");
+    } else if (r?.error === "UNAUTHORIZED_PARENT_PIN") {
+      showFlash("Cần xác thực mã PIN Phòng Bố Mẹ để thay đổi ngân sách.");
+    }
+  };
+
+  const handleMinutesMax = async (mins) => {
+    const r = await updateWeekly10Config({ minutesMax: mins }, true);
+    if (r?.success) {
+      showFlash(
+        r.deferredToNextWeek
+          ? `Đã hẹn mức ${mins} phút/tuần áp dụng từ Thứ 2 tuần sau (R08).`
+          : `Đã đặt quà tuần tối đa ${mins} phút.`
+      );
+    } else if (r?.error === "CONFLICT_STALE_REVISION") {
+      showFlash("Dữ liệu vừa thay đổi trên thiết bị khác — đã tải bản mới nhất.");
+    } else if (r?.error === "UNAUTHORIZED_PARENT_PIN") {
+      showFlash("Cần xác thực mã PIN Phòng Bố Mẹ để thay đổi cấu hình.");
+    }
   };
 
   const handleStampPreset = async (preset) => {
@@ -308,16 +347,13 @@ export default function RoutinePlannerCard({ showFlash }) {
 
           {weekly10.rewardMode === "money" && (
             <div className="space-y-2">
-              <p className="text-scale-2xs text-gray-500">Mức tối đa mỗi tuần (tự chia 10 phần, làm tròn xuống không vượt ví):</p>
+              <p className="text-scale-2xs text-gray-500">Mức tối đa mỗi tuần (tự chia 10 phần, làm tròn xuống; đổi giữa tuần áp dụng từ Thứ 2 tuần sau):</p>
               <div className="grid grid-cols-3 gap-1.5">
                 {[30000, 50000, 100000].map((amt) => (
                   <button
                     key={amt}
                     type="button"
-                    onClick={() => {
-                      updateWeekly10Config({ moneyMaxVnd: amt });
-                      showFlash(`Đã đặt quà tuần tối đa ${amt.toLocaleString("vi-VN")}đ.`);
-                    }}
+                    onClick={() => handleMoneyMax(amt)}
                     className={`min-h-tap rounded-xl border text-scale-xs font-bold ${
                       weekly10.moneyMaxVnd === amt
                         ? "bg-forest-light/30 border-forest text-forest-dark"
@@ -333,16 +369,13 @@ export default function RoutinePlannerCard({ showFlash }) {
 
           {weekly10.rewardMode === "minutes" && (
             <div className="space-y-2">
-              <p className="text-scale-2xs text-gray-500">Tổng phút giải trí tùy chọn tối đa mỗi tuần (mỗi phần = 10%):</p>
+              <p className="text-scale-2xs text-gray-500">Tổng phút giải trí tùy chọn tối đa mỗi tuần (mỗi phần = 10%; đổi giữa tuần áp dụng từ Thứ 2 tuần sau):</p>
               <div className="grid grid-cols-3 gap-1.5">
                 {[30, 50, 60].map((mins) => (
                   <button
                     key={mins}
                     type="button"
-                    onClick={() => {
-                      updateWeekly10Config({ minutesMax: mins });
-                      showFlash(`Đã đặt quà tuần tối đa ${mins} phút.`);
-                    }}
+                    onClick={() => handleMinutesMax(mins)}
                     className={`min-h-tap rounded-xl border text-scale-xs font-bold ${
                       weekly10.minutesMax === mins
                         ? "bg-forest-light/30 border-forest text-forest-dark"
@@ -354,6 +387,12 @@ export default function RoutinePlannerCard({ showFlash }) {
                 ))}
               </div>
             </div>
+          )}
+
+          {weekly10.pendingConfig && (
+            <p className="text-[11px] font-semibold text-forest-dark bg-forest-light/20 border border-forest/25 rounded-xl px-3 py-2">
+              Đã hẹn cấu hình mới cho Thứ 2 tuần sau (giữ nguyên cam kết tuần hiện tại theo R08).
+            </p>
           )}
 
           <Collapsible

@@ -1,65 +1,70 @@
 /**
- * Weekly 10 Persistence Adapter (P0-01 + P0-02).
+ * Weekly 10 Server-Authoritative Persistence Adapter (P0-01 + P0-02 + P1-01 + P1-02).
  *
- * - Với cloud child: mọi mutation đặc quyền Bố Mẹ BẮT BUỘC đi qua server-side
- *   atomic RPC `apply_weekly10_mutation` (row lock FOR UPDATE + CAS expected_revision
- *   + eventId idempotency + verify_parent_pin). KHÔNG bao giờ để client upsert ghi đè mù.
- * - Với local/demo child (không có row Supabase): thực thi pure engine local fail-closed.
+ * - Với cloud child: TẤT CẢ mutations weekly10 (cả Kid actions: ensure_week, request_repair,
+ *   record_independent_day lẫn Parent actions: record_violation, undo_last_event,
+ *   approve_repair, reject_repair, settle_week, claim_stamp_card, update_config)
+ *   BẮT BUỘC đi qua server RPC `weekly10_dispatch(...)`.
+ *   Server sở hữu 100% revision, đồng hồ VN (Asia/Ho_Chi_Minh), row lock FOR UPDATE,
+ *   CAS expected_revision, eventId idempotency và verify_parent_pin().
+ * - Với local/demo child (không có row Supabase): thực thi pure engine local.
  */
 
 import { normalizeWeekly10 } from "./weekly10";
 
+const PARENT_ONLY_ACTIONS = new Set([
+  "record_violation",
+  "undo_last_event",
+  "approve_repair",
+  "reject_repair",
+  "settle_week",
+  "claim_stamp_card",
+  "update_config",
+]);
+
 /**
- * Thực thi mutation đặc quyền Bố Mẹ với CAS + server PIN verification.
- * @param {object} params
- * @param {object|null} params.supabase         Supabase client (hoặc stub trong test)
- * @param {boolean} params.isCloudChild         true khi child lưu trên Supabase cloud
- * @param {string} params.childId
- * @param {string} params.parentPin             PIN trong memory của phiên Phòng Bố Mẹ (KHÔNG lưu localStorage)
- * @param {object} params.prevState             Full game state hiện tại
- * @param {string} params.eventId               ID duy nhất chống replay
- * @param {(state: object, now: Date) => { state: object, result: object }} params.mutateFn
- * @param {Date} [params.now]
- * @returns {Promise<{ state: object, result: object, syncedFromServer?: boolean }>}
+ * Dispatch một action weekly10 lên server RPC (cloud) hoặc local engine (demo/local).
  */
-export async function commitParentWeekly10Mutation({
+export async function dispatchWeekly10Action({
   supabase,
   isCloudChild,
   childId,
-  parentPin,
+  action,
+  payload = {},
+  parentPin = null,
   prevState,
   eventId,
-  mutateFn,
+  localMutateFn,
   now = new Date(),
 }) {
   if (!prevState) {
     return { state: prevState, result: { success: false, error: "NO_STATE" } };
   }
 
-  const curW10 = normalizeWeekly10(prevState.weekly10, now);
-  const expectedRevision = curW10.revision;
-
-  const { state: candidateState, result: domainResult } = mutateFn(prevState, now);
-  if (!domainResult?.success) {
-    return { state: prevState, result: domainResult || { success: false, error: "MUTATION_REJECTED" } };
-  }
-
-  // Local-only hoặc Demo child: không có row Supabase
+  // Local-only hoặc Demo child: thực thi pure domain engine cục bộ
   if (!isCloudChild || !supabase) {
-    return { state: candidateState, result: domainResult };
+    if (typeof localMutateFn !== "function") {
+      return { state: prevState, result: { success: false, error: "MISSING_LOCAL_MUTATOR" } };
+    }
+    const { state: nextState, result } = localMutateFn(prevState, now);
+    return { state: nextState, result };
   }
 
-  // Cloud child: FAIL-CLOSED nếu chưa có PIN Bố Mẹ trong phiên
-  if (!parentPin || typeof parentPin !== "string") {
+  // Cloud child: FAIL-CLOSED nếu action đặc quyền Bố Mẹ thiếu PIN phiên
+  if (PARENT_ONLY_ACTIONS.has(action) && (!parentPin || typeof parentPin !== "string")) {
     return { state: prevState, result: { success: false, error: "UNAUTHORIZED_PARENT_PIN" } };
   }
 
-  const { data, error } = await supabase.rpc("apply_weekly10_mutation", {
+  const curW10 = normalizeWeekly10(prevState.weekly10, now);
+  const expectedRevision = curW10.revision;
+
+  const { data, error } = await supabase.rpc("weekly10_dispatch", {
     p_child_id: childId,
-    p_parent_pin: parentPin,
+    p_action: action,
+    p_payload: payload || {},
     p_expected_revision: expectedRevision,
     p_event_id: eventId || "",
-    p_next_weekly10: candidateState.weekly10,
+    p_parent_pin: PARENT_ONLY_ACTIONS.has(action) ? parentPin : null,
   });
 
   if (error) {
@@ -83,9 +88,10 @@ export async function commitParentWeekly10Mutation({
     };
   }
 
-  const committedW10 = normalizeWeekly10(data.weekly10 || candidateState.weekly10, now);
+  const committedW10 = normalizeWeekly10(data.weekly10, now);
+  const { ok: _ok, weekly10: _w, ...meta } = data;
   return {
-    state: { ...candidateState, weekly10: committedW10 },
-    result: { ...domainResult, committedByServer: true },
+    state: { ...prevState, weekly10: committedW10 },
+    result: { success: true, committedByServer: true, ...meta },
   };
 }

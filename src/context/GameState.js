@@ -32,7 +32,7 @@ import * as journeySystem from "@/lib/game/journeys";
 import { applyOnboardingSetup as applyOnboardingSetupPure } from "@/lib/game/onboarding";
 import { generateTimetableTasks } from "@/lib/game/timetable";
 import * as weekly10System from "@/lib/game/weekly10";
-import { commitParentWeekly10Mutation } from "@/lib/game/weekly10Persistence";
+import { dispatchWeekly10Action } from "@/lib/game/weekly10Persistence";
 import { buildPresetTasks, buildTimetableRoutineTasks, normalizeSchedule } from "@/lib/game/routine";
 import { deliverGiftToSibling } from "@/lib/siblingGift";
 import { playSound } from "@/lib/sound";
@@ -151,14 +151,24 @@ export function GameProvider({ children }) {
       const reconciled = reconcileRewardsForAge(nextState.rewards, activeChild?.ui_mode);
       if (reconciled.changed) nextState = { ...nextState, rewards: reconciled.rewards };
 
-      // B01 + B02: hợp nhất weekly10 đa thiết bị & lazy-roll tuần mới (không sinh thưởng hồi tố)
-      if (localData?.weekly10 && cloudData?.weekly10) {
-        nextState = {
-          ...nextState,
-          weekly10: weekly10System.reconcileWeekly10State(localData.weekly10, cloudData.weekly10),
-        };
+      // B02 + P0-02: với cloud child, server sở hữu revision và rollover tuần qua weekly10_dispatch('ensure_week');
+      // chỉ local child mới roll cục bộ để không bao giờ lệch revision với DB.
+      const childIsCloud = cloudEnabled && supabase && user && !String(activeChildId).startsWith("local_");
+      if (childIsCloud) {
+        const ensured = await dispatchWeekly10Action({
+          supabase,
+          isCloudChild: true,
+          childId: activeChildId,
+          action: "ensure_week",
+          prevState: nextState,
+          eventId: `ensure_${Date.now()}`,
+        });
+        if (ensured.result?.success || ensured.syncedFromServer) {
+          nextState = ensured.state;
+        }
+      } else {
+        nextState = weekly10System.ensureWeekly10Week(nextState);
       }
-      nextState = weekly10System.ensureWeekly10Week(nextState);
 
       loadedChildRef.current = activeChildId;
       setState(nextState);
@@ -190,7 +200,28 @@ export function GameProvider({ children }) {
         supabase
           .from("game_states")
           .upsert({ child_id: activeChildId, state: toSave, updated_at: new Date().toISOString() })
-          .then(() => {});
+          .then(async ({ error }) => {
+            if (error) return;
+            // P0-02 + P1-02: sau khi tasks đã đồng bộ lên DB, để server tự xác minh & ghi nhận independentDays
+            const cur = stateRef.current;
+            if (!cur) return;
+            const today = weekly10System.vnDateKey(new Date());
+            if (cur.weekly10?.lastIndependentDate === today) return;
+            const checked = weekly10System.recordIndependentDay(cur, cur.tasks);
+            if (checked === cur) return; // chưa hoàn thành đủ việc hôm nay -> không gọi RPC thừa
+            const res = await dispatchWeekly10Action({
+              supabase,
+              isCloudChild: true,
+              childId: activeChildId,
+              action: "record_independent_day",
+              prevState: cur,
+              eventId: `ind_${today}`,
+            });
+            if (res.result?.success && !res.result?.noop) {
+              setState(res.state);
+              stateRef.current = res.state;
+            }
+          });
       }, CLOUD_SYNC_DEBOUNCE_MS);
     }
     return () => clearTimeout(syncTimerRef.current);
@@ -334,14 +365,15 @@ export function GameProvider({ children }) {
         if (events?.bossDefeated) {
           setTimeout(() => fireConfetti({ particleCount: 200, spread: 100, origin: { y: 0.5 } }), 300);
         }
-        return weekly10System.recordIndependentDay(next, next.tasks);
+        // P0-02: chỉ tăng local cho local/demo child; cloud child gọi server weekly10_dispatch('record_independent_day')
+        return isCloudChild ? next : weekly10System.recordIndependentDay(next, next.tasks);
       }
 
       playSound("uncomplete");
       return economy.uncompleteTask(prev, id).state;
     });
     return outcome;
-  }, []);
+  }, [isCloudChild]);
 
   // V1.3: Parent-log — parent marks a task done FOR the child (Token Economy
   // model: adult observes & credits; child never touches the phone). Completes
@@ -360,10 +392,10 @@ export function GameProvider({ children }) {
       };
       outcome = { success: true };
       playSound("coin");
-      return weekly10System.recordIndependentDay(next, next.tasks);
+      return isCloudChild ? next : weekly10System.recordIndependentDay(next, next.tasks);
     });
     return outcome;
-  }, []);
+  }, [isCloudChild]);
 
   // ---------------- P0: Approval (escrow) actions ----------------
   const approveTask = useCallback((taskId) => {
@@ -888,20 +920,22 @@ export function GameProvider({ children }) {
   }, []);
 
   // ---------------- P1 PA3: Weekly 10 + 1 Thẻ Tích Ô + Routine Planner ----------------
-  // P0-01 + P0-02: mọi mutation đặc quyền Bố Mẹ đi qua server-side atomic CAS + PIN RPC (với cloud child)
-  const runParentWeekly10 = useCallback(
-    async (eventPrefix, mutateFn, onSuccessSound = null, onConfetti = null) => {
+  // P0-01 + P0-02: Server-Authoritative Action RPC `weekly10_dispatch` cho TẤT CẢ mutations (cloud)
+  const runWeekly10Action = useCallback(
+    async (action, payload, eventPrefix, localMutateFn, onSuccessSound = null, onConfetti = null) => {
       const prev = stateRef.current;
       if (!prev) return { success: false, error: "NO_STATE" };
       const eventId = makeUniqueId(eventPrefix);
-      const committed = await commitParentWeekly10Mutation({
+      const committed = await dispatchWeekly10Action({
         supabase,
         isCloudChild,
         childId: activeChildId,
+        action,
+        payload,
         parentPin: parentSessionPinRef.current,
         prevState: prev,
         eventId,
-        mutateFn: (st, now) => mutateFn(st, eventId, now),
+        localMutateFn: (st, now) => localMutateFn(st, eventId, now),
       });
       if (committed.result?.success || committed.syncedFromServer) {
         setState(committed.state);
@@ -910,7 +944,7 @@ export function GameProvider({ children }) {
       if (committed.result?.error === "UNAUTHORIZED_PARENT_PIN") {
         parentSessionPinRef.current = "";
       }
-      if (committed.result?.success) {
+      if (committed.result?.success && !committed.result?.noop) {
         if (onSuccessSound) {
           const soundName = typeof onSuccessSound === "function" ? onSuccessSound(committed.result) : onSuccessSound;
           if (soundName) playSound(soundName);
@@ -924,92 +958,102 @@ export function GameProvider({ children }) {
 
   const recordWeekly10Violation = useCallback(
     (ruleId) =>
-      runParentWeekly10(
+      runWeekly10Action(
+        "record_violation",
+        { ruleId },
         "w10v",
         (prev, eventId, now) =>
           weekly10System.recordWeekly10Violation(prev, { ruleId, actor: "parent", eventId }, now),
         (r) => (r.kind === "deducted" ? "uncomplete" : "complete")
       ),
-    [runParentWeekly10]
+    [runWeekly10Action]
   );
 
   const undoWeekly10Event = useCallback(
     () =>
-      runParentWeekly10(
+      runWeekly10Action(
+        "undo_last_event",
+        {},
         "w10u",
         (prev, _eventId, now) => weekly10System.undoLastWeekly10Event(prev, { actor: "parent" }, now),
         "complete"
       ),
-    [runParentWeekly10]
+    [runWeekly10Action]
   );
 
-  const requestWeekly10Repair = useCallback((slipId) => {
-    let outcome = { success: false };
-    setState((prev) => {
-      if (!prev) return prev;
-      const { state: next, result } = weekly10System.requestWeekly10Repair(prev, { slipId });
-      outcome = result;
-      if (result.success) playSound("complete");
-      return result.success ? next : prev;
-    });
-    return outcome;
-  }, []);
+  const requestWeekly10Repair = useCallback(
+    (slipId) =>
+      runWeekly10Action(
+        "request_repair",
+        { slipId },
+        "w10rq",
+        (prev, _eventId, now) => weekly10System.requestWeekly10Repair(prev, { slipId }, now),
+        "complete"
+      ),
+    [runWeekly10Action]
+  );
 
   const approveWeekly10Repair = useCallback(
     () =>
-      runParentWeekly10(
+      runWeekly10Action(
+        "approve_repair",
+        {},
         "w10r",
         (prev, eventId, now) => weekly10System.approveWeekly10Repair(prev, { actor: "parent", eventId }, now),
         "reward",
         () => fireConfetti({ particleCount: 50, spread: 50, colors: ["#2E7D32", "#2E7CD6"] })
       ),
-    [runParentWeekly10]
+    [runWeekly10Action]
   );
 
   const rejectWeekly10Repair = useCallback(
     () =>
-      runParentWeekly10("w10rj", (prev, _eventId, now) =>
+      runWeekly10Action("reject_repair", {}, "w10rj", (prev, _eventId, now) =>
         weekly10System.rejectWeekly10Repair(prev, { actor: "parent" }, now)
       ),
-    [runParentWeekly10]
+    [runWeekly10Action]
   );
 
   const settleWeekly10 = useCallback(
     () =>
-      runParentWeekly10(
+      runWeekly10Action(
+        "settle_week",
+        {},
         "w10s",
         (prev, eventId, now) => weekly10System.settleWeekly10(prev, { actor: "parent", eventId }, now),
         "reward",
         () => fireConfetti({ particleCount: 70, spread: 60, colors: ["#2E7D32", "#E8A13A"] })
       ),
-    [runParentWeekly10]
+    [runWeekly10Action]
   );
 
   const claimWeekly10StampCard = useCallback(
     () =>
-      runParentWeekly10(
+      runWeekly10Action(
+        "claim_stamp_card",
+        {},
         "w10c",
         (prev, eventId, now) => weekly10System.claimWeekly10StampCard(prev, { actor: "parent", eventId }, now),
         "level-up",
         () => fireConfetti({ particleCount: 100, spread: 75, colors: ["#2E7CD6", "#E8A13A", "#2E7D32"] })
       ),
-    [runParentWeekly10]
+    [runWeekly10Action]
   );
 
   const startNewWeekly10Week = useCallback(
     () =>
-      runParentWeekly10("w10nw", (prev, _eventId, now) =>
+      runWeekly10Action("ensure_week", {}, "w10nw", (prev, _eventId, now) =>
         weekly10System.startNewWeekly10Week(prev, { actor: "parent" }, now)
       ),
-    [runParentWeekly10]
+    [runWeekly10Action]
   );
 
   const updateWeekly10Config = useCallback(
     (patch, deferToNextWeek = false) =>
-      runParentWeekly10("w10cfg", (prev, _eventId, now) =>
+      runWeekly10Action("update_config", { ...patch, deferToNextWeek }, "w10cfg", (prev, _eventId, now) =>
         weekly10System.updateWeekly10Config(prev, { actor: "parent", patch, deferToNextWeek }, now)
       ),
-    [runParentWeekly10]
+    [runWeekly10Action]
   );
 
   const applyRoutinePreset = useCallback((presetId) => {

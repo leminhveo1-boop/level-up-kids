@@ -59,6 +59,14 @@ export default function Weekly10EnforcementCard({ showFlash }) {
       showFlash("Tuần này đã chốt sổ rồi.");
       return true;
     }
+    if (r.error === "SETTLE_BEFORE_SUNDAY_BLOCKED") {
+      showFlash("Chỉ chốt sổ vào Chủ Nhật (hoặc chốt bù tuần trước) để giữ đúng nhịp tuần nhé.");
+      return true;
+    }
+    if (r.error === "WEEK_NOT_ENDED_YET") {
+      showFlash("Chưa sang Thứ 2 tuần mới — hệ thống sẽ tự mở 10/10 khi tuần mới bắt đầu.");
+      return true;
+    }
     if (r.error === "DAILY_RECOVERY_LIMIT") {
       showFlash("Hôm nay đã phục hồi đủ 1 phần rồi (giới hạn 1 phần/ngày).");
       return true;

@@ -19,7 +19,6 @@ export const VALID_REWARD_MODES = ["stamp_card", "money", "minutes"];
 export const VALID_STAMP_TARGETS = [10, 20, 30];
 const MAX_LOGS = 30;
 const MAX_PROCESSED_EVENTS = 60;
-const MAX_SETTLED_WEEKS = 52;
 
 export const DEFAULT_WEEKLY10_RULES = [
   { id: "w10_r1", title: "Tắt màn hình đúng giờ quy định", familiarized: true, enabled: true },
@@ -133,7 +132,7 @@ export function normalizeWeekly10(raw, now = new Date()) {
   const minutesMax = Number.isInteger(raw.minutesMax) && raw.minutesMax >= 0 ? raw.minutesMax : 50;
   const stampCard = normalizeStampCard(raw.stampCard);
   const settledWeekKeys = Array.isArray(raw.settledWeekKeys)
-    ? [...new Set(raw.settledWeekKeys.filter((k) => typeof k === "string"))].slice(-MAX_SETTLED_WEEKS)
+    ? [...new Set(raw.settledWeekKeys.filter((k) => typeof k === "string"))]
     : [];
   const settled = Boolean(raw.settled) || settledWeekKeys.includes(weekKey);
   const processedEventIds = Array.isArray(raw.processedEventIds)
@@ -443,6 +442,13 @@ export function settleWeekly10(state, { actor, eventId } = {}, now = new Date())
     return { state, result: { success: false, error: "WEEK_ALREADY_SETTLED" } };
   }
 
+  // P1-01: Cutoff Chủ Nhật theo múi giờ VN (hoặc chốt bù cho tuần đã kết thúc w.weekKey < currentWeek)
+  const vnParts = vnDateParts(now);
+  const currentWeek = vnWeekKey(now);
+  if (w.weekKey >= currentWeek && vnParts.weekday !== "sun") {
+    return { state, result: { success: false, error: "SETTLE_BEFORE_SUNDAY_BLOCKED" } };
+  }
+
   const today = vnDateKey(now);
   const payout = calculateWeekly10Payout(w);
   let nextCard = { ...w.stampCard };
@@ -471,7 +477,7 @@ export function settleWeekly10(state, { actor, eventId } = {}, now = new Date())
     ...w,
     revision: w.revision + 1,
     settled: true,
-    settledWeekKeys: [...w.settledWeekKeys, w.weekKey].slice(-MAX_SETTLED_WEEKS),
+    settledWeekKeys: [...new Set([...w.settledWeekKeys, w.weekKey])],
     stampCard: nextCard,
     pendingRepair: null,
     lastEvent: null,
@@ -503,25 +509,16 @@ export function claimWeekly10StampCard(state, { actor, eventId } = {}, now = new
   return { state: { ...state, weekly10: nextW }, result: { success: true, claimedTitle } };
 }
 
-/** Mở tuần mới thủ công sau khi đã chốt sổ (áp dụng pendingConfig nếu có). */
-export function startNewWeekly10Week(state, { actor, nextWeekKey } = {}, now = new Date()) {
+/** Mở tuần mới khi tuần mới đã thực sự bắt đầu theo giờ VN (P1-01 / R09). */
+export function startNewWeekly10Week(state, { actor } = {}, now = new Date()) {
   if (!requireParent(actor)) return { state, result: { success: false, error: "UNAUTHORIZED_ACTOR" } };
   const w = normalizeWeekly10(state?.weekly10, now);
-  const withPending = applyPendingConfig(w);
-  const targetWeekKey = typeof nextWeekKey === "string" && /^\d{4}-W\d{2}$/.test(nextWeekKey) ? nextWeekKey : vnWeekKey(now);
-  const nextW = {
-    ...withPending,
-    weekKey: targetWeekKey,
-    revision: w.revision + 1,
-    shares: WEEKLY10_MAX_SHARES,
-    openSlips: [],
-    lastRecoveredDate: "",
-    pendingRepair: null,
-    lastEvent: null,
-    settled: false,
-    logs: appendLog(w.logs, `${vnDateKey(now)}: Mở chu kỳ tuần mới 10/10 phần quà`),
-  };
-  return { state: { ...state, weekly10: nextW }, result: { success: true } };
+  const currentWeek = vnWeekKey(now);
+  if (currentWeek <= w.weekKey) {
+    return { state, result: { success: false, error: "WEEK_NOT_ENDED_YET" } };
+  }
+  const rolled = ensureWeekly10Week(state, now);
+  return { state: rolled, result: { success: true, weekKey: currentWeek } };
 }
 
 /**
@@ -562,18 +559,30 @@ export function updateWeekly10Config(state, { actor, patch = {}, deferToNextWeek
   }
 
   let nextW = { ...w, revision: w.revision + 1 };
+  const hasRewardPolicyChange =
+    VALID_REWARD_MODES.includes(patch.rewardMode) ||
+    (Number.isInteger(patch.moneyMaxVnd) && patch.moneyMaxVnd >= 0) ||
+    (Number.isInteger(patch.minutesMax) && patch.minutesMax >= 0);
 
-  if (deferToNextWeek) {
-    nextW.pendingConfig = {
-      ...(w.pendingConfig || {}),
-      ...(VALID_REWARD_MODES.includes(patch.rewardMode) ? { rewardMode: patch.rewardMode } : {}),
-      ...(Number.isInteger(patch.moneyMaxVnd) && patch.moneyMaxVnd >= 0 ? { moneyMaxVnd: patch.moneyMaxVnd } : {}),
-      ...(Number.isInteger(patch.minutesMax) && patch.minutesMax >= 0 ? { minutesMax: patch.minutesMax } : {}),
-    };
-  } else {
-    if (VALID_REWARD_MODES.includes(patch.rewardMode)) nextW.rewardMode = patch.rewardMode;
-    if (Number.isInteger(patch.moneyMaxVnd) && patch.moneyMaxVnd >= 0) nextW.moneyMaxVnd = patch.moneyMaxVnd;
-    if (Number.isInteger(patch.minutesMax) && patch.minutesMax >= 0) nextW.minutesMax = patch.minutesMax;
+  // P1-01 / R08: Khi tuần đang chạy (chưa chốt và revision > 0), mọi thay đổi chế độ/ngân sách thưởng
+  // bắt buộc hẹn áp dụng từ Thứ 2 tuần sau (pendingConfig) để không đổi luật giữa tuần.
+  const effectiveDefer = Boolean(deferToNextWeek) || (!w.settled && w.revision > 0);
+  let deferredToNextWeek = false;
+
+  if (hasRewardPolicyChange) {
+    if (effectiveDefer) {
+      deferredToNextWeek = true;
+      nextW.pendingConfig = {
+        ...(w.pendingConfig || {}),
+        ...(VALID_REWARD_MODES.includes(patch.rewardMode) ? { rewardMode: patch.rewardMode } : {}),
+        ...(Number.isInteger(patch.moneyMaxVnd) && patch.moneyMaxVnd >= 0 ? { moneyMaxVnd: patch.moneyMaxVnd } : {}),
+        ...(Number.isInteger(patch.minutesMax) && patch.minutesMax >= 0 ? { minutesMax: patch.minutesMax } : {}),
+      };
+    } else {
+      if (VALID_REWARD_MODES.includes(patch.rewardMode)) nextW.rewardMode = patch.rewardMode;
+      if (Number.isInteger(patch.moneyMaxVnd) && patch.moneyMaxVnd >= 0) nextW.moneyMaxVnd = patch.moneyMaxVnd;
+      if (Number.isInteger(patch.minutesMax) && patch.minutesMax >= 0) nextW.minutesMax = patch.minutesMax;
+    }
   }
 
   // Stamp card title/icon/target update preserving filled progress
@@ -589,10 +598,15 @@ export function updateWeekly10Config(state, { actor, patch = {}, deferToNextWeek
   }
 
   if (Array.isArray(patch.rules)) {
-    nextW.rules = normalizeRules(patch.rules);
+    const oldById = new Map(w.rules.map((r) => [r.id, r]));
+    nextW.rules = normalizeRules(patch.rules).map((r) => ({
+      ...r,
+      // Không bao giờ cho phép reset familiarized=true về false (R03)
+      familiarized: Boolean(oldById.get(r.id)?.familiarized) || Boolean(r.familiarized),
+    }));
   }
 
-  return { state: { ...state, weekly10: nextW }, result: { success: true } };
+  return { state: { ...state, weekly10: nextW }, result: { success: true, deferredToNextWeek } };
 }
 
 /**
@@ -628,7 +642,7 @@ export function reconcileWeekly10State(localRaw, remoteRaw, now = new Date()) {
   const a = normalizeWeekly10(localRaw, now);
   const b = normalizeWeekly10(remoteRaw, now);
   const winner = b.revision >= a.revision ? b : a;
-  const settledWeekKeys = [...new Set([...a.settledWeekKeys, ...b.settledWeekKeys])].slice(-MAX_SETTLED_WEEKS);
+  const settledWeekKeys = [...new Set([...a.settledWeekKeys, ...b.settledWeekKeys])];
   const processedEventIds = [...new Set([...a.processedEventIds, ...b.processedEventIds])].slice(-MAX_PROCESSED_EVENTS);
   const independentDays = Math.max(a.independentDays, b.independentDays);
   return {
