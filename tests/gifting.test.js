@@ -13,25 +13,39 @@ describe("findGift", () => {
 });
 
 describe("deductGiftCost", () => {
-  test("deducts heroCoins on the sender when affordable", () => {
-    const state = { ...createInitialState({ name: "Sender" }), heroCoins: 50 };
-    const gift = GIFT_CATALOG[0];
+  test("food gift deducts points (not heroCoins) when affordable", () => {
+    const state = { ...createInitialState({ name: "Sender" }), points: 50, heroCoins: 0 };
+    const gift = GIFT_CATALOG[0]; // gift_meat
     const { state: next, result } = deductGiftCost(state, gift.id);
     expect(result.success).toBe(true);
-    expect(next.heroCoins).toBe(50 - gift.cost);
-    expect(state.heroCoins).toBe(50); // immutability
+    expect(next.points).toBe(50 - gift.cost);
+    expect(next.heroCoins).toBe(0);
+    expect(state.points).toBe(50); // immutability
   });
 
-  test("fails when sender can't afford it", () => {
-    const state = { ...createInitialState({ name: "Sender" }), heroCoins: 2 };
-    const { state: next, result } = deductGiftCost(state, "gift_coins");
+  test("food gift fails with NOT_ENOUGH_POINTS when sender lacks points", () => {
+    const state = { ...createInitialState({ name: "Sender" }), points: 2, heroCoins: 100 };
+    const { state: next, result } = deductGiftCost(state, "gift_meat");
+    expect(result.success).toBe(false);
+    expect(result.error).toBe("NOT_ENOUGH_POINTS");
+    expect(next).toBe(state);
+  });
+
+  test("coin gift deducts heroCoins and fails with NOT_ENOUGH_COINS when short", () => {
+    const rich = { ...createInitialState({ name: "Sender" }), heroCoins: 20 };
+    const ok = deductGiftCost(rich, "gift_coins");
+    expect(ok.result.success).toBe(true);
+    expect(ok.state.heroCoins).toBe(10);
+
+    const poor = { ...createInitialState({ name: "Sender" }), heroCoins: 2, points: 500 };
+    const { state: next, result } = deductGiftCost(poor, "gift_coins");
     expect(result.success).toBe(false);
     expect(result.error).toBe("NOT_ENOUGH_COINS");
-    expect(next).toBe(state); // untouched
+    expect(next).toBe(poor); // untouched
   });
 
   test("fails for an invalid gift id", () => {
-    const state = { ...createInitialState({ name: "Sender" }), heroCoins: 999 };
+    const state = { ...createInitialState({ name: "Sender" }), heroCoins: 999, points: 999 };
     const { result } = deductGiftCost(state, "not_a_gift");
     expect(result.error).toBe("INVALID_GIFT");
   });

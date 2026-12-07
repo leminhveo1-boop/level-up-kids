@@ -186,10 +186,10 @@ export function createDemoState() {
     activeMount: demoPetMount.id,
     activePet: null,
     miningHistory: [
-      { id: "mh1", title: "🌟 RƯƠNG BÁU THẦN THOẠI 🌟", coins: 12, rarity: "legendary", rarityText: "Huyền Thoại ⚡", isCritical: true, timestamp: now - 60_000 },
-      { id: "mh2", title: "👑 Hũ Xu Vàng Khổng Lồ 👑", coins: 6, rarity: "epic", rarityText: "Sử Thi 👑", isCritical: false, timestamp: now - 180_000 },
-      { id: "mh3", title: "🥚 Nhận 1 Trứng hiếm: 🐺 Trứng Sói", coins: 0, rarity: "legendary", rarityText: "Trứng Thú Cưng 🥚", isCritical: false, isMaterial: true, timestamp: now - 400_000 },
-      { id: "mh4", title: "🔷 Quặng Bạc Lấp Lánh 🔷", coins: 3, rarity: "rare", rarityText: "Hiếm 🔷", isCritical: false, timestamp: now - 700_000 },
+      { id: "mh1", title: "🌟 RƯƠNG BÁU THẦN THOẠI 🌟", points: 12, rarity: "legendary", rarityText: "Huyền Thoại ⚡", isCritical: true, timestamp: now - 60_000 },
+      { id: "mh2", title: "👑 Hũ Điểm Vàng Khổng Lồ 👑", points: 6, rarity: "epic", rarityText: "Sử Thi 👑", isCritical: false, timestamp: now - 180_000 },
+      { id: "mh3", title: "🥚 Nhận 1 Trứng hiếm: 🐺 Trứng Sói", points: 0, rarity: "legendary", rarityText: "Trứng Thú Cưng 🥚", isCritical: false, isMaterial: true, timestamp: now - 400_000 },
+      { id: "mh4", title: "🔷 Quặng Bạc Lấp Lánh 🔷", points: 3, rarity: "rare", rarityText: "Hiếm 🔷", isCritical: false, timestamp: now - 700_000 },
     ],
     encouragements: [
       { id: "demo_msg", text: "Bố mẹ rất tự hào về con! Cố lên nhé chiến binh nhỏ! 💪❤️", read: false },

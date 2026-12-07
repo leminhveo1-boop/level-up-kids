@@ -5,30 +5,31 @@ import { createInitialState } from "@/lib/game/constants";
 
 const freshState = (overrides = {}) => ({ ...createInitialState({ name: "Tí" }), ...overrides });
 
-describe("cosmetics shop (Góc Của Tớ)", () => {
-  test("buy deducts coins, adds ownership, auto-equips", () => {
-    const state = freshState({ heroCoins: 100 });
-    const { state: next, result } = buyCosmetic(state, "hat_cap"); // 20c
+describe("cosmetics shop (Góc Của Tớ — mua bằng Điểm ⭐)", () => {
+  test("buy deducts points (not heroCoins), adds ownership, auto-equips", () => {
+    const state = freshState({ points: 100, heroCoins: 0 });
+    const { state: next, result } = buyCosmetic(state, "hat_cap"); // 20 ⭐
 
     expect(result.success).toBe(true);
-    expect(next.heroCoins).toBe(80);
+    expect(next.points).toBe(80);
+    expect(next.heroCoins).toBe(0);
     expect(next.cosmetics.owned).toContain("hat_cap");
     expect(next.cosmetics.equipped.hat).toBe("hat_cap");
     // immutability
-    expect(state.heroCoins).toBe(100);
+    expect(state.points).toBe(100);
   });
 
-  test("cannot buy without enough coins or twice", () => {
-    const poor = freshState({ heroCoins: 10 });
-    expect(buyCosmetic(poor, "hat_crown").result.error).toBe("NOT_ENOUGH_COINS");
+  test("cannot buy without enough points or twice", () => {
+    const poor = freshState({ points: 10, heroCoins: 500 });
+    expect(buyCosmetic(poor, "hat_crown").result.error).toBe("NOT_ENOUGH_POINTS");
 
-    const rich = freshState({ heroCoins: 500 });
+    const rich = freshState({ points: 500 });
     const once = buyCosmetic(rich, "hat_cap").state;
     expect(buyCosmetic(once, "hat_cap").result.error).toBe("ALREADY_OWNED");
   });
 
   test("equip/unequip owned items only, slot-checked", () => {
-    let state = freshState({ heroCoins: 500 });
+    let state = freshState({ points: 500 });
     state = buyCosmetic(state, "frame_gold").state;
     state = buyCosmetic(state, "frame_ice").state; // auto-equips ice
 
@@ -47,7 +48,7 @@ describe("cosmetics shop (Góc Của Tớ)", () => {
   });
 
   test("D6 Căn Cứ: room slots buy + equip + resolve like avatar slots", () => {
-    let state = freshState({ heroCoins: 500 });
+    let state = freshState({ points: 500 });
     state = buyCosmetic(state, "wall_galaxy").state; // roomWall, auto-equip
     state = buyCosmetic(state, "furn_trophy").state; // roomFurniture
     expect(state.cosmetics.equipped.roomWall).toBe("wall_galaxy");
@@ -63,7 +64,7 @@ describe("cosmetics shop (Góc Của Tớ)", () => {
   });
 
   test("getEquipped resolves catalog entries", () => {
-    let state = freshState({ heroCoins: 500 });
+    let state = freshState({ points: 500 });
     state = buyCosmetic(state, "pet_bow").state;
     const eq = getEquipped(state);
     expect(eq.petAccessory.name).toBe("Nơ Xinh Cho Pet");

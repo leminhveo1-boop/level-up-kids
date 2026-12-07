@@ -123,8 +123,8 @@ export function rollAllowancePeriod(state, now = new Date()) {
  */
 function grantAllowanceCoins(state, coinReward, now) {
   const wanted = Math.max(0, Math.floor(coinReward || 0));
+  if (wanted === 0) return { state, granted: 0, capped: false };
   const rolled = rollAllowancePeriod(state, now);
-  if (wanted === 0) return { state: rolled, granted: 0, capped: false };
   const budgetCoins = budgetCoinsFor(rolled.parentConfig);
   const earned = rolled.allowance?.earnedCoins || 0;
   const room = Math.max(0, budgetCoins - earned);

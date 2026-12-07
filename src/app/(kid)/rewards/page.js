@@ -7,6 +7,7 @@ import { useLang } from "@/context/LanguageContext";
 import BottomNav from "@/ui/BottomNav";
 import AllowanceProgressKid from "@/features/kid/components/AllowanceProgressKid";
 import PledgeKidCard from "@/features/kid/components/PledgeKidCard";
+import { budgetCoinsFor } from "@/lib/game/economy";
 import { ChevronLeft } from "lucide-react";
 
 export default function RewardsPage() {
@@ -22,7 +23,10 @@ export default function RewardsPage() {
     isTimerActive,
     heroCoins,
     points,
+    parentConfig,
   } = useGame();
+
+  const showCoins = budgetCoinsFor(parentConfig) > 0 || heroCoins > 0;
 
   const [selectedReward, setSelectedReward] = useState(null); // Reward to redeem
   const [shortageReward, setShortageReward] = useState(null); // Reward that child doesn't have enough coins for
@@ -95,6 +99,8 @@ export default function RewardsPage() {
     }
   };
 
+  const effectiveTab = showCoins ? rewardsTab : "points";
+
   return (
     <div className="flex flex-col flex-grow relative pb-20">
       
@@ -118,11 +124,13 @@ export default function RewardsPage() {
               <span className="text-[11px] font-black text-forest-dark">{points} {t("game.points")}</span>
             </div>
             
-            {/* Hero Coins Wallet */}
-            <div className="bg-amber-light border border-amber/30 px-2.5 py-1 rounded-full flex items-center gap-1 shadow-sm">
-              <span className="text-xs">🪙</span>
-              <span className="text-[11px] font-black text-coin">{heroCoins} {t("game.coin")}</span>
-            </div>
+            {/* Hero Coins Wallet — chỉ hiện khi gia đình bật Quỹ tiêu vặt hoặc con đang có Xu */}
+            {showCoins && (
+              <div className="bg-amber-light border border-amber/30 px-2.5 py-1 rounded-full flex items-center gap-1 shadow-sm">
+                <span className="text-xs">🪙</span>
+                <span className="text-[11px] font-black text-coin">{heroCoins} {t("game.coin")}</span>
+              </div>
+            )}
           </div>
         </div>
 
@@ -159,44 +167,46 @@ export default function RewardsPage() {
           )}
         </div>
 
-        {/* DUAL CURRENCY STORE TAB SWITCHER */}
-        <div className="bg-sand-light border-2 border-sand p-1 rounded-2xl flex items-center gap-1.5 text-xs font-black shadow-inner">
-          <button
-            onClick={() => setRewardsTab("points")}
-            className={`w-1/2 py-3 px-4 rounded-xl border-2 btn-game-transition flex items-center justify-center gap-1.5 ${
-              rewardsTab === "points"
-                ? "bg-forest border-forest text-white shadow-game-forest"
-                : "bg-white border-transparent text-gray-500 hover:text-forest"
-            }`}
-          >
-            <span>🎮</span>
-            <span>{t("game.rw.tabPoints")}</span>
-          </button>
-          <button
-            onClick={() => setRewardsTab("heroCoins")}
-            className={`w-1/2 py-3 px-4 rounded-xl border-2 btn-game-transition flex items-center justify-center gap-1.5 ${
-              rewardsTab === "heroCoins"
-                ? "bg-amber border-amber text-white shadow-game-amber"
-                : "bg-white border-transparent text-gray-500 hover:text-amber"
-            }`}
-          >
-            <span>🪙</span>
-            <span>{t("game.rw.tabCoins")}</span>
-          </button>
-        </div>
+        {/* DUAL CURRENCY STORE TAB SWITCHER — chỉ hiện khi gia đình bật Quỹ tiêu vặt hoặc con có Xu */}
+        {showCoins && (
+          <div className="bg-sand-light border-2 border-sand p-1 rounded-2xl flex items-center gap-1.5 text-xs font-black shadow-inner">
+            <button
+              onClick={() => setRewardsTab("points")}
+              className={`w-1/2 py-3 px-4 rounded-xl border-2 btn-game-transition flex items-center justify-center gap-1.5 ${
+                effectiveTab === "points"
+                  ? "bg-forest border-forest text-white shadow-game-forest"
+                  : "bg-white border-transparent text-gray-500 hover:text-forest"
+              }`}
+            >
+              <span>🎮</span>
+              <span>{t("game.rw.tabPoints")}</span>
+            </button>
+            <button
+              onClick={() => setRewardsTab("heroCoins")}
+              className={`w-1/2 py-3 px-4 rounded-xl border-2 btn-game-transition flex items-center justify-center gap-1.5 ${
+                effectiveTab === "heroCoins"
+                  ? "bg-amber border-amber text-white shadow-game-amber"
+                  : "bg-white border-transparent text-gray-500 hover:text-amber"
+              }`}
+            >
+              <span>🪙</span>
+              <span>{t("game.rw.tabCoins")}</span>
+            </button>
+          </div>
+        )}
 
         {/* Pha E — Quỹ của con: chỉ hiện ở tab Xu (nơi con nghĩ về tiền thật) */}
-        {rewardsTab === "heroCoins" && <AllowanceProgressKid />}
-        {rewardsTab === "heroCoins" && <PledgeKidCard />}
+        {effectiveTab === "heroCoins" && <AllowanceProgressKid />}
+        {effectiveTab === "heroCoins" && <PledgeKidCard />}
 
         {/* REWARDS STORE ITEMS LIST */}
         <div className="space-y-3">
           <div className="flex items-center justify-between">
             <h3 className="text-sm font-black text-forest-dark uppercase tracking-wider">
-              {rewardsTab === "points" ? t("game.rw.storeTitlePoints") : t("game.rw.storeTitleCoins")}
+              {effectiveTab === "points" ? t("game.rw.storeTitlePoints") : t("game.rw.storeTitleCoins")}
             </h3>
             <span className="text-[11px] font-black text-gray-400 bg-sand px-2 py-0.5 rounded-full uppercase">
-              {t("game.rw.wallet")} {rewardsTab === "points" ? `${points} ⭐` : `${heroCoins} 🪙`}
+              {t("game.rw.wallet")} {effectiveTab === "points" ? `${points} ⭐` : `${heroCoins} 🪙`}
             </span>
           </div>
           
@@ -204,11 +214,11 @@ export default function RewardsPage() {
             {rewards
               .filter((r) => {
                 const currency = r.currency || "points";
-                return currency === rewardsTab;
+                return currency === effectiveTab;
               })
               .map((r) => {
-                const isAffordable = rewardsTab === "heroCoins" ? heroCoins >= r.cost : points >= r.cost;
-                const costSymbol = rewardsTab === "heroCoins" ? "🪙" : "⭐";
+                const isAffordable = effectiveTab === "heroCoins" ? heroCoins >= r.cost : points >= r.cost;
+                const costSymbol = effectiveTab === "heroCoins" ? "🪙" : "⭐";
                 
                 // Set up Rarity colors
                 let rarityText = t("game.rw.rarity.common");

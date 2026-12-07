@@ -125,7 +125,9 @@ export default function BossPage() {
 
               {lootResult ? (
                 <div className="bg-amber-50 border-2 border-amber rounded-2xl p-4 max-w-xs mx-auto space-y-1">
-                  <p className="text-sm font-black text-amber-800">{t("game.boss.lootCoins", { coins: lootResult.coins })}</p>
+                  <p className="text-sm font-black text-amber-800">
+                    {t("game.boss.lootCoins", { coins: lootResult.points ?? lootResult.coins ?? 0 })}
+                  </p>
                   {lootResult.egg && (
                     <p className="text-sm font-black text-amber-800">{t("game.boss.lootEgg", { egg: EGG_LABELS[lootResult.egg] })}</p>
                   )}

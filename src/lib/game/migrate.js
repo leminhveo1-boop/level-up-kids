@@ -181,6 +181,10 @@ export function migrateState(data) {
     journey: data.journey || null,
     journeysCompleted: data.journeysCompleted || [],
     lastJourneyCompleted: data.lastJourneyCompleted || null,
+    tomorrowPlan: data.tomorrowPlan || null,
+    timetable: data.timetable || null,
+    todayReview: data.todayReview || null,
+    remindersToday: Number.isFinite(data.remindersToday) ? Math.max(0, Math.trunc(data.remindersToday)) : 0,
     savedAt: data.savedAt || 0,
   };
 }

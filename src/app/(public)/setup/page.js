@@ -8,7 +8,7 @@ import { getJourneysForAge, JOURNEY_AGE_BANDS, recommendJourneys, getPainpointBy
 import PainpointPicker from "@/features/parent/components/PainpointPicker";
 import { track } from "@/lib/analytics";
 import { COIN_RATE_VND } from "@/lib/game/constants";
-import { seedScaffoldLevel } from "@/lib/game/scaffolding";
+import { ageBandForAge, vndToStarterPoints } from "@/lib/game/onboarding";
 
 /**
  * Onboarding wizard — from "paid" to "child playing" in under 3 minutes.
@@ -117,18 +117,20 @@ function CapabilityRow({ label, options, value, onChange }) {
 
 export default function SetupWizardPage() {
   const router = useRouter();
-  const { isLoaded, charName, journey, startJourney, addCustomTask, addCustomReward, setParentPin, parentConfig, setParentConfig } = useGame();
+  const { isLoaded, charName, birthYear, setParentPin, applyOnboardingSetup } = useGame();
   const { authLoaded, activeChildId, isDemo, isCloudChild, changeParentPin, uiMode } = useAuth();
 
   const [step, setStep] = useState(1);
   const initialAgeBand = uiMode === "teen" ? "13-15" : "7-9";
   const [ageBand, setAgeBand] = useState(initialAgeBand);
+  const [ageSyncedFromProfile, setAgeSyncedFromProfile] = useState(false);
   const [painpoints, setPainpoints] = useState([]);
   const [selfStart, setSelfStart] = useState("some"); // câu 2: tự khởi động
   const [selfPlan, setSelfPlan] = useState("sometimes"); // câu 3: tự lập kế hoạch
   const [selectedJourney, setSelectedJourney] = useState(() => getJourneysForAge(initialAgeBand)[0]?.id || null);
   const [showExtraTasks, setShowExtraTasks] = useState(false);
   const [checkedTasks, setCheckedTasks] = useState(() => TASKS_BY_AGE[initialAgeBand].map(() => false));
+  const [allowanceBudgetVnd, setAllowanceBudgetVnd] = useState(0); // 0 = đổi quà bằng Điểm ⭐; >0 = bật Quỹ tiêu vặt 🪙
   const [rewards, setRewards] = useState(REWARDS_BY_AGE[initialAgeBand].map((r) => ({ ...r, enabled: true })));
   const [pin1, setPin1] = useState("");
   const [pin2, setPin2] = useState("");
@@ -136,10 +138,24 @@ export default function SetupWizardPage() {
 
   // VND → xu theo tỷ giá CỐ ĐỊNH 1 xu = 1000đ (đồng bộ toàn app, phụ huynh nhẩm được)
   const vndToCoins = (vnd) => Math.max(1, Math.round(vnd / COIN_RATE_VND));
+  const allowanceOn = allowanceBudgetVnd >= COIN_RATE_VND;
 
   useEffect(() => {
     if (authLoaded && isLoaded && (!activeChildId || isDemo)) router.replace("/family");
   }, [authLoaded, isLoaded, activeChildId, isDemo, router]);
+
+  // Pre-select đúng nhóm tuổi nếu bố mẹ đã nhập tuổi ở /register
+  useEffect(() => {
+    if (!isLoaded || ageSyncedFromProfile || !Number.isInteger(birthYear)) return;
+    const derived = ageBandForAge(new Date().getFullYear() - birthYear);
+    if (derived && TASKS_BY_AGE[derived]) {
+      setAgeBand(derived);
+      setSelectedJourney(getJourneysForAge(derived)[0]?.id || null);
+      setCheckedTasks(TASKS_BY_AGE[derived].map(() => false));
+      setRewards(REWARDS_BY_AGE[derived].map((r) => ({ ...r, enabled: true })));
+    }
+    setAgeSyncedFromProfile(true);
+  }, [isLoaded, ageSyncedFromProfile, birthYear]);
 
   if (!isLoaded || !authLoaded) {
     return (
@@ -209,38 +225,34 @@ export default function SetupWizardPage() {
       setParentPin(pin1);
     }
 
-    // Apply everything at once
-    // Lưu "chẩn đoán" + seed level scaffolding khởi đầu (3 câu → L1 mặc định, chỉ L2 khi CẢ HAI mạnh + tuổi ≥10).
-    // Nguồn "chẩn đoán" cũng dùng cho thẻ Khoảnh khắc sau này.
-    const seededScaffoldLevel = seedScaffoldLevel({ ageBand, selfStart, selfPlan });
-    setParentConfig({
-      ...(parentConfig || {}),
-      intake: { ageBand, painpoints, selfStart, selfPlan, updatedAt: Date.now() },
-      scaffoldLevel: seededScaffoldLevel,
-      scaffoldMode: "auto",
+    // P0: Áp dụng setup nguyên tử — bỏ 11 DEFAULT_TASKS rác, nạp lộ trình + việc đúng tuổi,
+    // đồng bộ tiền tệ quà theo Quỹ tiêu vặt và tặng Starter Pet Kit cho Ngày 1.
+    const extraTasks = TASKS_BY_AGE[ageBand].filter((_, i) => checkedTasks[i]);
+    const setupRes = applyOnboardingSetup({
+      ageBand,
+      painpoints,
+      selfStart,
+      selfPlan,
+      selectedJourneyId: selectedJourney,
+      extraTasks,
+      fallbackAgeTasks: TASKS_BY_AGE[ageBand],
+      rewards,
+      allowanceBudgetVnd: allowanceOn ? allowanceBudgetVnd : 0,
+      allowancePeriod: "week",
+      birthYear,
     });
-    if (selectedJourney && !journey) {
-      const r = startJourney(selectedJourney);
-      if (r.success) track("journey_started", { id: selectedJourney, source: "onboarding" });
+    if (selectedJourney && setupRes.success) {
+      track("journey_started", { id: selectedJourney, source: "onboarding" });
     }
-    TASKS_BY_AGE[ageBand].forEach((task, i) => {
-      if (checkedTasks[i]) {
-        addCustomTask(task.title, task.exp, task.category, false, task.points, task.energy);
-      }
-    });
-    rewards.forEach((r) => {
-      if (r.enabled && r.title.trim()) {
-        addCustomReward(r.title.trim(), vndToCoins(r.vnd), "perk", 0, "rare", "heroCoins");
-      }
-    });
 
     track("onboarding_completed", {
       age_band: ageBand,
       painpoints: painpoints.join(","),
       journey: selectedJourney || "none",
-      tasks: checkedTasks.filter(Boolean).length,
-      rewards: rewards.filter((r) => r.enabled).length,
-      scaffold_level: seededScaffoldLevel,
+      tasks: setupRes.taskCount || extraTasks.length,
+      rewards: setupRes.rewardCount || rewards.filter((r) => r.enabled).length,
+      scaffold_level: setupRes.scaffoldLevel || 1,
+      allowance_on: Boolean(setupRes.allowanceOn),
     });
     router.push("/dashboard");
   };
@@ -403,12 +415,36 @@ export default function SetupWizardPage() {
         </div>
       )}
 
-      {/* STEP 2: first rewards with VND conversion */}
+      {/* STEP 2: first rewards + optional allowance budget */}
       {step === 2 && (
         <div className="space-y-4 flex-grow">
+          <div className="bg-sand-light/70 border border-sand rounded-2xl p-3.5 space-y-2">
+            <label htmlFor="setup-allowance-input" className="block text-xs font-black text-forest-dark">
+              Quỹ tiêu vặt mỗi tuần (tuỳ chọn)
+            </label>
+            <div className="flex items-center gap-2">
+              <input
+                id="setup-allowance-input"
+                type="number"
+                inputMode="numeric"
+                value={allowanceBudgetVnd || ""}
+                onChange={(e) => setAllowanceBudgetVnd(Math.max(0, parseInt(e.target.value, 10) || 0))}
+                placeholder="0 = đổi quà bằng Điểm ⭐"
+                className="flex-grow bg-white border border-sand rounded-xl px-3 py-2 text-xs font-bold text-forest-dark focus:outline-none focus:border-forest"
+                min={0}
+                step={10000}
+              />
+              <span className="text-[11px] font-bold text-gray-500 flex-shrink-0">VNĐ/tuần</span>
+            </div>
+            <p className="text-[10.5px] text-gray-500 leading-snug">
+              {allowanceOn
+                ? `Đã bật Quỹ tiêu vặt (${vndToCoins(allowanceBudgetVnd)} 🪙/tuần, 1🪙 = ${COIN_RATE_VND.toLocaleString("vi-VN")}₫). App sẽ tự chia Xu vào nhiệm vụ để con tích đổi quà bên dưới.`
+                : "Để trống (0) nếu chưa muốn gắn tiền thật — 3 phần quà bên dưới sẽ đổi bằng Điểm ⭐ con kiếm được mỗi ngày."}
+            </p>
+          </div>
+
           <p className="text-xs font-bold text-gray-500">
-            Đặt 3 phần quà đầu tiên — bé nhìn thấy mục tiêu là có động lực ngay! (1 🪙 ={" "}
-            {COIN_RATE_VND.toLocaleString("vi-VN")}₫)
+            Đặt 3 phần quà đầu tiên — bé nhìn thấy mục tiêu là có động lực ngay!
           </p>
 
           {rewards.map((r, i) => (
@@ -453,7 +489,9 @@ export default function SetupWizardPage() {
                   step={5000}
                 />
                 <span className="text-[10px] font-bold text-gray-400">VNĐ ≈</span>
-                <span className="text-xs font-black text-amber-dark">{vndToCoins(r.vnd)} 🪙</span>
+                <span className="text-xs font-black text-amber-dark">
+                  {allowanceOn ? `${vndToCoins(r.vnd)} 🪙` : `${vndToStarterPoints(r.vnd)} ⭐`}
+                </span>
               </div>
             </div>
           ))}

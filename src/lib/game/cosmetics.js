@@ -53,8 +53,8 @@ export const DEFAULT_COSMETICS = {
 };
 
 /**
- * Buy a cosmetic with hero coins.
- * @returns {{ state: object, result: { success: boolean, error?: string, item?: object } }}
+ * Buy a cosmetic with points (⭐ — tiền game).
+ * @returns {{ state: object, result: { success: boolean, error?: string, item?: object, shortage?: number } }}
  */
 export function buyCosmetic(state, cosmeticId) {
   const item = COSMETICS_CATALOG.find((c) => c.id === cosmeticId);
@@ -64,14 +64,15 @@ export function buyCosmetic(state, cosmeticId) {
   if (cosmetics.owned.includes(cosmeticId)) {
     return { state, result: { success: false, error: "ALREADY_OWNED" } };
   }
-  if (state.heroCoins < item.cost) {
-    return { state, result: { success: false, error: "NOT_ENOUGH_COINS", shortage: item.cost - state.heroCoins } };
+  const points = state.points || 0;
+  if (points < item.cost) {
+    return { state, result: { success: false, error: "NOT_ENOUGH_POINTS", shortage: item.cost - points } };
   }
 
   return {
     state: {
       ...state,
-      heroCoins: state.heroCoins - item.cost,
+      points: points - item.cost,
       cosmetics: {
         ...cosmetics,
         owned: [...cosmetics.owned, cosmeticId],

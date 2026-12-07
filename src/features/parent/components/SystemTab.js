@@ -50,13 +50,14 @@ export default function SystemTab() {
 
   const handleSaveConfig = (e) => {
     e.preventDefault();
-    setParentConfig({
+    setParentConfig((prev) => ({
+      ...(prev || {}),
       screenMaxMinutesPerDay: maxMinutes,
       screenRedeemMaxPerWeek: maxRedeems,
       requireAllMandatory: requireMandatory,
       smartAutoApprove: smartAuto,
       maxCoinBalance: maxCoins,
-    });
+    }));
     showFlash("Đã lưu thiết lập! ✅");
   };
 

@@ -9,6 +9,22 @@ import { COMPARE_MIN_LAST_WEEK_DAYS } from "./constants";
 const sumCompleted = (days) => days.reduce((acc, d) => acc + (d.completed || 0), 0);
 
 /**
+ * Chuẩn hóa chuỗi ngày (hỗ trợ cả `YYYY-MM-DD` của planning.js và `D/M/YYYY` của
+ * `toLocaleDateString("vi-VN")` trong GameState.lastResetDate) về `YYYY-MM-DD`.
+ * Chuỗi không khớp định dạng ngày được giữ nguyên để tương thích test/key tùy biến.
+ */
+export function normalizeDateKey(raw) {
+  const s = String(raw || "").trim();
+  if (!s) return "";
+  const vn = /^(\d{1,2})\/(\d{1,2})\/(\d{4})$/.exec(s);
+  if (vn) {
+    const [, d, m, y] = vn;
+    return `${y}-${m.padStart(2, "0")}-${d.padStart(2, "0")}`;
+  }
+  return s;
+}
+
+/**
  * GĐ0 — tầng ĐO North Star (T3). North Star = việc QUAN TRỌNG con TỰ khởi động
  * đúng giờ, không cần nhắc. Đo đầy đủ ở tầng máy để dựng insight điểm-mạnh sau
  * này; TUYỆT ĐỐI không phô con số này như một điểm số phán xét cho trẻ.
@@ -25,13 +41,13 @@ export function northStarSignals(state, closingDate = "") {
   // ponytail: remindersToday là counter thô, CHƯA có UI tăng — nối khi nút
   // "bố mẹ nhắc" ra đời (D3.4). Tới đó field vẫn ghi 0 an toàn.
   const reminders = Math.trunc(Number(state?.remindersToday));
+  const planDate = normalizeDateKey(state?.tomorrowPlan?.targetDate);
+  const closeKey = normalizeDateKey(closingDate);
   return {
     remindersNeeded: Number.isFinite(reminders) ? Math.max(0, reminders) : 0,
     importantDone: important.filter((t) => t.completed).length,
     importantTotal: important.length,
-    plannedLastNight: Boolean(
-      state?.tomorrowPlan && closingDate && state.tomorrowPlan.targetDate === closingDate
-    ),
+    plannedLastNight: Boolean(planDate && closeKey && planDate === closeKey),
   };
 }
 

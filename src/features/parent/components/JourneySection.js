@@ -24,7 +24,10 @@ export default function JourneySection({ showFlash }) {
 
   // Lưu "chẩn đoán" của bố mẹ — nguồn cho thẻ Khoảnh khắc sau này
   const saveIntake = (ageBand, painpoints) =>
-    setParentConfig({ ...(parentConfig || {}), intake: { ageBand, painpoints, updatedAt: Date.now() } });
+    setParentConfig((prev) => ({
+      ...(prev || {}),
+      intake: { ...(prev?.intake || {}), ageBand, painpoints, updatedAt: Date.now() },
+    }));
 
   return (
     <div className="bg-white border-2 border-forest/30 rounded-xl p-4 space-y-3">

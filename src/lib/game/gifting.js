@@ -6,25 +6,36 @@
  */
 
 export const GIFT_CATALOG = [
-  { id: "gift_meat", label: "Thịt Bò 🥩 cho thú cưng", emoji: "🥩", kind: "food", key: "meat", cost: 6 },
-  { id: "gift_candy", label: "Kẹo Ngọt 🍬 cho thú cưng", emoji: "🍬", kind: "food", key: "candy", cost: 6 },
-  { id: "gift_leaf", label: "Lá Cây 🌿 cho thú cưng", emoji: "🌿", kind: "food", key: "leaf", cost: 6 },
-  { id: "gift_coins", label: "7 Hero Coins 🪙", emoji: "🪙", kind: "coins", amount: 7, cost: 10 },
+  { id: "gift_meat", label: "Thịt Bò 🥩 cho thú cưng", emoji: "🥩", kind: "food", key: "meat", cost: 10, currency: "points" },
+  { id: "gift_candy", label: "Kẹo Ngọt 🍬 cho thú cưng", emoji: "🍬", kind: "food", key: "candy", cost: 10, currency: "points" },
+  { id: "gift_leaf", label: "Lá Cây 🌿 cho thú cưng", emoji: "🌿", kind: "food", key: "leaf", cost: 10, currency: "points" },
+  { id: "gift_coins", label: "7 Hero Coins 🪙", emoji: "🪙", kind: "coins", amount: 7, cost: 10, currency: "heroCoins" },
 ];
 
 export function findGift(giftId) {
   return GIFT_CATALOG.find((g) => g.id === giftId) || null;
 }
 
-/** Deduct the gift's cost from the SENDER's own state. */
+/** Deduct the gift's cost from the SENDER's own state (points for food, heroCoins for coin transfer). */
 export function deductGiftCost(state, giftId) {
   const gift = findGift(giftId);
   if (!gift) return { state, result: { success: false, error: "INVALID_GIFT" } };
-  if ((state.heroCoins || 0) < gift.cost) {
-    return { state, result: { success: false, error: "NOT_ENOUGH_COINS", shortage: gift.cost - state.heroCoins } };
+  if (gift.currency === "heroCoins") {
+    const coins = state.heroCoins || 0;
+    if (coins < gift.cost) {
+      return { state, result: { success: false, error: "NOT_ENOUGH_COINS", shortage: gift.cost - coins } };
+    }
+    return {
+      state: { ...state, heroCoins: coins - gift.cost },
+      result: { success: true, gift },
+    };
+  }
+  const pts = state.points || 0;
+  if (pts < gift.cost) {
+    return { state, result: { success: false, error: "NOT_ENOUGH_POINTS", shortage: gift.cost - pts } };
   }
   return {
-    state: { ...state, heroCoins: state.heroCoins - gift.cost },
+    state: { ...state, points: pts - gift.cost },
     result: { success: true, gift },
   };
 }

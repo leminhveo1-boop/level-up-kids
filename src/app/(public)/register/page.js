@@ -48,9 +48,19 @@ export default function RegisterPage() {
   const [nameInput, setNameInput] = useState("");
   const [selectedClass, setSelectedClass] = useState("Warrior");
   const [ageGroup, setAgeGroup] = useState("kid"); // kid 6-11 | teen 12+
+  const [birthYear, setBirthYear] = useState(""); // §13: hỏi ngay lúc tạo hồ sơ để mở đúng hệ quả & ageBand
   const [busy, setBusy] = useState(false);
   const [errorMessage, setErrorMessage] = useState("");
   const experienceBrand = getExperienceBrand(ageGroup);
+  const currentYear = new Date().getFullYear();
+
+  const handleSelectBirthYear = (raw) => {
+    setBirthYear(raw);
+    const yr = parseInt(raw, 10);
+    if (Number.isInteger(yr)) {
+      setAgeGroup(currentYear - yr >= 12 ? "teen" : "kid");
+    }
+  };
 
   const handleStartAdventure = async () => {
     if (!nameInput.trim()) {
@@ -76,14 +86,24 @@ export default function RegisterPage() {
       return;
     }
 
-    track("child_created", { char_class: selectedClass });
+    // Truyền birthYear tạm cho GameState.js nạp ngay vào state mới của con (không cần migration DB).
+    const parsedYear = parseInt(birthYear, 10);
+    if (res.child?.id && Number.isInteger(parsedYear)) {
+      try {
+        localStorage.setItem(`luk_pending_birthyear_${res.child.id}`, String(parsedYear));
+      } catch {
+        /* storage unavailable */
+      }
+    }
+
+    track("child_created", { char_class: selectedClass, has_birth_year: Number.isInteger(parsedYear) });
     router.push("/setup");
   };
 
   return (
     <div className="flex flex-col flex-grow p-6 relative">
       <div className="absolute top-0 right-0 w-32 h-32 bg-forest-accent opacity-20 rounded-full blur-2xl -z-10"></div>
-      
+
       {/* Back button */}
       <button
         onClick={() => router.push("/family")}
@@ -115,8 +135,30 @@ export default function RegisterPage() {
         />
       </div>
 
-      {/* Age group → UI mode (kid vs teen aesthetics) */}
+      {/* Age + UI mode (kid vs teen aesthetics) */}
       <div className="bg-white border-2 border-sand p-4 rounded-2xl shadow-game-flat space-y-3 mb-6">
+        <div className="space-y-1.5">
+          <label htmlFor="child-age-select" className="block text-xs font-black text-forest-dark">
+            Tuổi của con (giúp chọn đúng nhiệm vụ &amp; giao diện)
+          </label>
+          <select
+            id="child-age-select"
+            value={birthYear}
+            onChange={(e) => handleSelectBirthYear(e.target.value)}
+            className="w-full min-h-tap bg-sand-light border-2 border-sand rounded-xl px-3 py-2.5 text-sm font-bold text-forest-dark focus:outline-none focus:border-forest"
+          >
+            <option value="">— Chọn tuổi của con (khuyên dùng) —</option>
+            {Array.from({ length: 13 }, (_, i) => i + 4).map((age) => {
+              const yr = currentYear - age;
+              return (
+                <option key={yr} value={yr}>
+                  {age} tuổi (sinh năm {yr})
+                </option>
+              );
+            })}
+          </select>
+        </div>
+
         <label className="block text-xs font-black text-forest-dark uppercase tracking-wider">Nhóm Tuổi (chọn giao diện phù hợp)</label>
         <div className="grid grid-cols-2 gap-2">
           <button
@@ -147,7 +189,7 @@ export default function RegisterPage() {
         <label className="block text-xs font-black text-forest-dark">
           {ageGroup === "teen" ? "Chọn phong cách phát triển" : "Chọn lớp nhân vật"}
         </label>
-        
+
         <div className="space-y-3">
           {CLASSES.map((c) => {
             const isSelected = selectedClass === c.id;
@@ -156,8 +198,8 @@ export default function RegisterPage() {
                 key={c.id}
                 onClick={() => setSelectedClass(c.id)}
                 className={`w-full text-left bg-white border-2 rounded-2xl p-4 flex items-start gap-4 transition-all duration-100 ${
-                  isSelected 
-                    ? `border-forest shadow-game-forest translate-y-[-2px]` 
+                  isSelected
+                    ? "border-forest shadow-game-forest translate-y-[-2px]"
                     : "border-sand shadow-game-flat hover:border-sand-dark"
                 }`}
               >
@@ -172,7 +214,7 @@ export default function RegisterPage() {
                 <div className="flex-grow space-y-1">
                   <h3 className="text-sm font-extrabold text-forest-dark">{c.title}</h3>
                   <p className="text-[11px] text-gray-500 leading-normal">{c.description}</p>
-                  
+
                   {/* Stats previews */}
                   <div className="flex flex-wrap gap-2 pt-1.5">
                     {Object.entries(c.baseStats).map(([key, val]) => {
@@ -182,18 +224,18 @@ export default function RegisterPage() {
                       if (key === "discipline") statLabel = "⚡ Kỷ luật";
                       if (key === "creative") statLabel = "🎨 Sáng tạo";
                       if (key === "help") statLabel = "🤝 Giúp đỡ";
-                      
+
                       // Highlight key stat of class
                       const isMainStat = (key === "strength" && c.id === "Warrior") ||
                                        (key === "intellect" && c.id === "Mage") ||
                                        (key === "help" && c.id === "Druid");
 
                       return (
-                        <span 
-                          key={key} 
+                        <span
+                          key={key}
                           className={`text-[11px] font-bold px-2 py-0.5 rounded-full border ${
-                            isMainStat 
-                              ? "bg-amber-light border-amber text-amber" 
+                            isMainStat
+                              ? "bg-amber-light border-amber text-amber"
                               : "bg-sand-light border-sand text-gray-500"
                           }`}
                         >

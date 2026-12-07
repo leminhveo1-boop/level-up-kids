@@ -29,6 +29,7 @@ import { buildTinyTask } from "@/lib/game/habits";
 import { applyDefer, requestHelp, applyDrop, clearRescue } from "@/lib/game/rescue";
 import { applyTaskEdit, toInt } from "@/lib/game/taskEdit";
 import * as journeySystem from "@/lib/game/journeys";
+import { applyOnboardingSetup as applyOnboardingSetupPure } from "@/lib/game/onboarding";
 import { generateTimetableTasks } from "@/lib/game/timetable";
 import { deliverGiftToSibling } from "@/lib/siblingGift";
 import { playSound } from "@/lib/sound";
@@ -103,9 +104,30 @@ export function GameProvider({ children }) {
         chosen = cloudData || localData;
       }
 
+      let pendingBirthYear = null;
+      try {
+        const rawBy = localStorage.getItem(`luk_pending_birthyear_${activeChildId}`);
+        if (rawBy) {
+          const parsed = parseInt(rawBy, 10);
+          if (Number.isInteger(parsed) && parsed >= 1990 && parsed <= 2035) pendingBirthYear = parsed;
+          localStorage.removeItem(`luk_pending_birthyear_${activeChildId}`);
+        }
+      } catch {
+        /* storage unavailable */
+      }
+
       let nextState = chosen
         ? migrateState(chosen)
-        : createInitialState({ name: activeChild?.name, charClass: activeChild?.char_class, uiMode: activeChild?.ui_mode });
+        : createInitialState({
+            name: activeChild?.name,
+            charClass: activeChild?.char_class,
+            uiMode: activeChild?.ui_mode,
+            birthYear: pendingBirthYear,
+          });
+
+      if (pendingBirthYear !== null && !Number.isInteger(nextState.birthYear)) {
+        nextState = { ...nextState, birthYear: pendingBirthYear };
+      }
 
       if (!nextState.charName && activeChild?.name) {
         nextState = { ...nextState, charName: activeChild.name };
@@ -309,7 +331,11 @@ export function GameProvider({ children }) {
       const task = prev.tasks.find((t) => t.id === id);
       if (!task || task.completed) return prev;
       const { state: done } = economy.completeTask(prev, id);
-      const { state: next } = economy.approveTask(done, id);
+      const { state: approved } = economy.approveTask(done, id);
+      const next = {
+        ...approved,
+        tasks: approved.tasks.map((t) => (t.id === id ? clearRescue(t) : t)),
+      };
       outcome = { success: true };
       playSound("coin");
       return next;
@@ -618,6 +644,7 @@ export function GameProvider({ children }) {
         const messages = {
           INVALID_GIFT: "Món quà không hợp lệ! ❌",
           NOT_ENOUGH_COINS: `Chưa đủ Hero Coins! Cần thêm ${result.shortage} 🪙 nữa nhé! ⚠️`,
+          NOT_ENOUGH_POINTS: `Chưa đủ Điểm Tích Lũy! Cần thêm ${result.shortage} ⭐ nữa nhé! ⚠️`,
         };
         return { success: false, message: messages[result.error] || "Có lỗi xảy ra! ❌" };
       }
@@ -894,6 +921,22 @@ export function GameProvider({ children }) {
     setState((prev) => (prev ? { ...prev, lastJourneyCompleted: null } : prev));
   }, []);
 
+  // ---------------- P0: Hoàn tất Setup Wizard nguyên tử (bỏ 11 task rác) ----------------
+  const applyOnboardingSetup = useCallback((opts) => {
+    let outcome = { success: false };
+    setState((prev) => {
+      if (!prev) return prev;
+      const { state: next, result } = applyOnboardingSetupPure(prev, opts);
+      outcome = result;
+      if (result.success) {
+        playSound("reward");
+        fireConfetti({ particleCount: 70, spread: 60, colors: ["#2E7D32", "#4CAF50", "#D97706"] });
+      }
+      return result.success ? next : prev;
+    });
+    return outcome;
+  }, []);
+
   const addCustomReward = useCallback(
     (title, costVal, typeVal, minutes = 0, rarityVal = "rare", currencyVal = "points") => {
       setState((prev) => {
@@ -1086,6 +1129,7 @@ export function GameProvider({ children }) {
         startJourney,
         cancelJourney,
         clearJourneyCelebration,
+        applyOnboardingSetup,
         addCustomReward,
         updateReward,
         deleteReward,
@@ -1185,6 +1229,7 @@ export function GameProvider({ children }) {
       startJourney,
       cancelJourney,
       clearJourneyCelebration,
+      applyOnboardingSetup,
       addCustomReward,
       updateReward,
       deleteReward,

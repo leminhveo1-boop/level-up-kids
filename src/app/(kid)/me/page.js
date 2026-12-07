@@ -39,7 +39,7 @@ export default function MyCornerPage() {
   const {
     isLoaded,
     charName,
-    heroCoins,
+    points,
     cosmetics,
     buyCosmetic,
     equipCosmetic,
@@ -78,7 +78,7 @@ export default function MyCornerPage() {
     const r = buyCosmetic(item.id);
     if (r.success) {
       showFlash(true, t("game.me.buyOk", { name: item.name }));
-    } else if (r.error === "NOT_ENOUGH_COINS") {
+    } else if (r.error === "NOT_ENOUGH_POINTS") {
       showFlash(false, t("game.me.buyShort", { n: r.shortage }));
     } else {
       showFlash(false, t("game.me.buyFail"));
@@ -102,8 +102,8 @@ export default function MyCornerPage() {
             <ChevronLeft size={14} /><span>Trang chính</span>
           </button>
           <div className="bg-amber-light border border-amber/30 px-3 py-1.5 rounded-full flex items-center gap-1">
-            <span>🪙</span>
-            <span className="text-scale-2xs font-black text-coin">{heroCoins} {t("game.coin")}</span>
+            <span>⭐</span>
+            <span className="text-scale-2xs font-black text-amber-dark">{points} {t("game.points")}</span>
           </div>
         </div>
 
@@ -315,12 +315,12 @@ export default function MyCornerPage() {
                       <button
                         onClick={() => handleBuy(item)}
                         className={`w-full min-h-tap rounded-xl text-scale-2xs font-black border-2 active:scale-95 transition-transform ${
-                          heroCoins >= item.cost
+                          points >= item.cost
                             ? "bg-amber text-white border-amber"
                             : "bg-gray-100 text-gray-400 border-sand"
                         }`}
                       >
-                        {item.cost} 🪙
+                        {item.cost} ⭐
                       </button>
                     )}
                   </div>

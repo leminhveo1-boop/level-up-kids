@@ -7,6 +7,7 @@ import { useAuth } from "@/context/AuthContext";
 import { useLang } from "@/context/LanguageContext";
 import confetti from "canvas-confetti";
 import BottomNav from "@/ui/BottomNav";
+import { budgetCoinsFor } from "@/lib/game/economy";
 import { ChevronLeft } from "lucide-react";
 
 export default function MiningCavePage() {
@@ -32,7 +33,10 @@ export default function MiningCavePage() {
     hatchPet,
     feedPet,
     setActiveCompanion,
+    parentConfig,
   } = useGame();
+
+  const showCoins = budgetCoinsFor(parentConfig) > 0 || heroCoins > 0;
 
   const [isStriking, setIsStriking] = useState(false); // Rock shake animation
   const [floatingTexts, setFloatingTexts] = useState([]); // Flying text list [{ id, text, type, x, y }]
@@ -41,6 +45,12 @@ export default function MiningCavePage() {
   const [errorMessage, setErrorMessage] = useState("");
 
   const [activeTab, setActiveTab] = useState("mine"); // 'mine' or 'pet'
+
+  useEffect(() => {
+    if (typeof window !== "undefined" && new URLSearchParams(window.location.search).get("tab") === "pet") {
+      setActiveTab("pet");
+    }
+  }, []);
   
   // Hatching states
   const [selectedEgg, setSelectedEgg] = useState(null);
@@ -174,11 +184,13 @@ export default function MiningCavePage() {
               <span className="text-[11px] font-black text-forest-dark">{points} {t("game.points")}</span>
             </div>
             
-            {/* Hero Coin Wallet */}
-            <div className="bg-amber-light border border-amber/30 px-2.5 py-1 rounded-full flex items-center gap-1 shadow-sm">
-              <span className="text-xs animate-bounce">🪙</span>
-              <span className="text-[11px] font-black text-coin">{heroCoins} {t("game.coin")}</span>
-            </div>
+            {/* Hero Coin Wallet — ẩn khi gia đình chưa bật Quỹ tiêu vặt và ví = 0 */}
+            {showCoins && (
+              <div className="bg-amber-light border border-amber/30 px-2.5 py-1 rounded-full flex items-center gap-1 shadow-sm">
+                <span className="text-xs animate-bounce">🪙</span>
+                <span className="text-[11px] font-black text-coin">{heroCoins} {t("game.coin")}</span>
+              </div>
+            )}
           </div>
         </div>
 

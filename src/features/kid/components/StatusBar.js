@@ -12,6 +12,7 @@ export default function StatusBar({
   energy,
   points,
   heroCoins,
+  showCoins = true,
   streak,
   streakFreezes,
   encouragements,
@@ -38,11 +39,13 @@ export default function StatusBar({
         <span className={num}>{points}</span>
       </button>
 
-      {/* Coins */}
-      <button type="button" onClick={() => router.push("/rewards")} className={`${pill} active:scale-95 transition-transform`}>
-        <Coins size={14} className="text-coin" fill="currentColor" />
-        <span className={num}>{heroCoins}</span>
-      </button>
+      {/* Coins — ẩn khi gia đình chưa bật Quỹ tiêu vặt và ví = 0 */}
+      {showCoins && (
+        <button type="button" onClick={() => router.push("/rewards")} className={`${pill} active:scale-95 transition-transform`}>
+          <Coins size={14} className="text-coin" fill="currentColor" />
+          <span className={num}>{heroCoins}</span>
+        </button>
+      )}
 
       {/* Streak (+ freeze) */}
       <div className={pill}>

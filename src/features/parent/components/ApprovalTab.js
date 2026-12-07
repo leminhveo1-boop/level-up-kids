@@ -6,9 +6,10 @@ import MomentCard from "./MomentCard";
 import InsightCard from "./InsightCard";
 import CaregiverShareButton from "./CaregiverShareButton";
 import { REJECT_REASONS } from "@/lib/game/economy";
+import { getReviewTogetherTasks } from "@/lib/game/rescue";
 import { restitutionEnabled } from "@/lib/game/age";
 import { maxRestitution } from "@/lib/game/consequences";
-import { Check, X, ShieldCheck, HandHeart, Users, Trees, Send, PlusCircle, ChevronDown, PenLine, Zap, Wrench } from "lucide-react";
+import { Check, X, ShieldCheck, HandHeart, Users, Trees, Send, PlusCircle, ChevronDown, PenLine, Zap, Wrench, HeartHandshake, CalendarClock } from "lucide-react";
 
 const VERIFY_META = {
   trust: { icon: HandHeart, label: "Con tự ghi nhận" },
@@ -31,6 +32,8 @@ export default function ApprovalTab() {
     approveAllPending,
     rejectTask,
     parentCompleteTask,
+    clearTaskRescue,
+    splitTask,
     heroCoins,
     setHeroCoins,
     points,
@@ -58,6 +61,9 @@ export default function ApprovalTab() {
   const pending = tasks.filter((t) => t.approval === "pending");
   // Tasks the child hasn't claimed yet — parent can log them directly
   const notDone = tasks.filter((t) => !t.completed);
+  // B1.2: việc con bấm "Nhờ người lớn" & việc con dời ≥3 lần cần cùng xem lại
+  const helpTasks = tasks.filter((t) => !t.completed && t.helpRequested);
+  const reviewTogetherTasks = getReviewTogetherTasks(tasks).filter((t) => !t.completed);
   const todayNudges = approvalNudges.length;
 
   const handleParentLog = (task) => {
@@ -130,6 +136,77 @@ export default function ApprovalTab() {
         <div className="bg-amber-light border border-amber/40 rounded-xl p-3 flex items-center gap-2 text-scale-xs font-bold text-amber-dark">
           <span className="text-lg">🕊️</span>
           <span>{charName} đã nhắc bố mẹ duyệt {todayNudges} lần hôm nay — con đang mong đấy!</span>
+        </div>
+      )}
+
+      {/* B1.2 — Con bấm "Nhờ người lớn" trên màn hình của con */}
+      {helpTasks.length > 0 && (
+        <div className="bg-white border border-sand rounded-xl p-4 space-y-3 shadow-game-flat">
+          <div className="flex items-center gap-2">
+            <HeartHandshake size={16} className="text-forest flex-shrink-0" />
+            <h3 className="text-scale-sm font-bold text-forest-dark">
+              {charName} nhờ bố mẹ làm cùng ({helpTasks.length})
+            </h3>
+          </div>
+          <div className="space-y-2">
+            {helpTasks.map((task) => (
+              <div key={task.id} className="border border-sand rounded-xl p-3 flex items-center gap-2.5">
+                <p className="flex-grow min-w-0 text-scale-xs font-bold text-forest-dark truncate">{task.title}</p>
+                <button
+                  type="button"
+                  onClick={() => handleParentLog(task)}
+                  className="min-h-tap flex-shrink-0 bg-forest text-white text-scale-2xs font-bold px-3 rounded-xl active:scale-95 transition-transform"
+                >
+                  Đã làm cùng
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    clearTaskRescue(task.id);
+                    showFlash(`Đã ghi nhận lời nhờ của ${charName}.`);
+                  }}
+                  className="min-h-tap flex-shrink-0 bg-white border border-sand text-gray-500 text-scale-2xs font-bold px-3 rounded-xl active:scale-95 transition-transform"
+                >
+                  Đã thấy
+                </button>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* B1.2 — Việc con chủ động dời ≥3 lần: gợi ý bố mẹ cùng xem lại & chia nhỏ */}
+      {reviewTogetherTasks.length > 0 && (
+        <div className="bg-white border border-sand rounded-xl p-4 space-y-3 shadow-game-flat">
+          <div className="flex items-center gap-2">
+            <CalendarClock size={16} className="text-gray-500 flex-shrink-0" />
+            <h3 className="text-scale-sm font-bold text-forest-dark">
+              Cần cùng {charName} xem lại ({reviewTogetherTasks.length})
+            </h3>
+          </div>
+          <p className="text-scale-2xs text-gray-500">
+            Con đã dời các việc này nhiều lần — thử chia nhỏ cho vừa sức thay vì nhắc thêm.
+          </p>
+          <div className="space-y-2">
+            {reviewTogetherTasks.map((task) => (
+              <div key={task.id} className="border border-sand rounded-xl p-3 flex items-center gap-2.5">
+                <div className="flex-grow min-w-0">
+                  <p className="text-scale-xs font-bold text-forest-dark truncate">{task.title}</p>
+                  <p className="text-scale-2xs text-gray-400">Đã dời {task.deferCount} lần</p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    splitTask(task.id);
+                    showFlash(`Đã tạo bản nhỏ hơn cho "${task.title}".`);
+                  }}
+                  className="min-h-tap flex-shrink-0 bg-forest text-white text-scale-2xs font-bold px-3 rounded-xl active:scale-95 transition-transform"
+                >
+                  Chia nhỏ
+                </button>
+              </div>
+            ))}
+          </div>
         </div>
       )}
 

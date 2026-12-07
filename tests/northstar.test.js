@@ -45,6 +45,14 @@ describe("northStarSignals (GĐ0 đo North Star — tầng máy)", () => {
     expect(northStarSignals({ tomorrowPlan: null }, "2026-07-28").plannedLastNight).toBe(false);
   });
 
+  test("plannedLastNight khớp cả định dạng vi-VN D/M/YYYY từ GameState.lastResetDate", () => {
+    const withPlan = (targetDate) => ({ tomorrowPlan: { targetDate } });
+    expect(northStarSignals(withPlan("2026-12-07"), "7/12/2026").plannedLastNight).toBe(true);
+    expect(northStarSignals(withPlan("2026-07-28"), "28/07/2026").plannedLastNight).toBe(true);
+    expect(northStarSignals(withPlan("2026-07-05"), "5/7/2026").plannedLastNight).toBe(true);
+    expect(northStarSignals(withPlan("2026-12-08"), "7/12/2026").plannedLastNight).toBe(false);
+  });
+
   test("thuần — không mutate state đầu vào", () => {
     const state = {
       tasks: [{ id: "a", importance: true, completed: true }],

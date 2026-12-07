@@ -26,7 +26,8 @@ import TomorrowPlanner from "@/features/kid/components/TomorrowPlanner";
 import DailyReviewCard from "@/features/kid/components/DailyReviewCard";
 import FocusSessionMode from "@/features/kid/components/FocusSessionMode";
 import BottomNav from "@/ui/BottomNav";
-import { Target, SlidersHorizontal, Coins, Globe, Mail, NotebookPen } from "lucide-react";
+import { budgetCoinsFor } from "@/lib/game/economy";
+import { Target, SlidersHorizontal, Coins, Globe, Mail, NotebookPen, Sparkles } from "lucide-react";
 
 export default function DashboardPage() {
   const router = useRouter();
@@ -52,6 +53,8 @@ export default function DashboardPage() {
     lastPointsGain,
     setLastPointsGain,
     pets,
+    inventory,
+    parentConfig,
     activePet,
     activeMount,
     pendingCount,
@@ -202,6 +205,11 @@ export default function DashboardPage() {
   const completedTasksCount = tasks.filter((t) => t.completed).length;
   const totalTasksCount = tasks.length;
   const completionPercentage = totalTasksCount > 0 ? Math.round((completedTasksCount / totalTasksCount) * 100) : 0;
+  const showCoins = budgetCoinsFor(parentConfig) > 0 || heroCoins > 0;
+  const hasStarterEggReady =
+    (!pets || pets.length === 0) &&
+    ((inventory?.eggs?.base || 0) + (inventory?.eggs?.wolf || 0) + (inventory?.eggs?.dragon || 0) > 0) &&
+    ((inventory?.potions?.fire || 0) + (inventory?.potions?.ice || 0) + (inventory?.potions?.magic || 0) > 0);
 
   const filteredTasks = tasks.filter((task) => taskFilter === "all" || task.category === taskFilter);
 
@@ -239,6 +247,7 @@ export default function DashboardPage() {
           energy={energy}
           points={points}
           heroCoins={heroCoins}
+          showCoins={showCoins}
           streak={streak}
           streakFreezes={streakFreezes}
           encouragements={encouragements}
@@ -274,6 +283,23 @@ export default function DashboardPage() {
           activePetObj={activePetObj}
           activeMountObj={activeMountObj}
         />
+
+        {/* P0 — Quà chào mừng ngày 1: con có sẵn trứng & thuốc → mời ấp bạn đồng hành ngay */}
+        {hasStarterEggReady && (
+          <button
+            type="button"
+            onClick={() => router.push("/mining?tab=pet")}
+            className="w-full bg-white border-2 accent-border rounded-2xl p-3.5 flex items-center gap-3 text-left shadow-game-flat active:scale-[0.99] transition-transform"
+          >
+            <span className="w-10 h-10 rounded-xl accent-soft-bg flex items-center justify-center flex-shrink-0 accent-text">
+              <Sparkles size={20} />
+            </span>
+            <span className="flex-grow min-w-0">
+              <span className="block text-scale-xs font-bold text-forest-dark">Con có 1 quả trứng đang chờ ấp!</span>
+              <span className="block text-scale-2xs text-gray-500">Chạm để mở khóa bạn thú cưng đầu tiên ngay bây giờ</span>
+            </span>
+          </button>
+        )}
 
         {/* 🛤️ B-lite: active journey — the child's guided path (sits with tasks) */}
         {journey && <JourneyCard journey={journey} tasks={tasks} />}
@@ -408,7 +434,7 @@ export default function DashboardPage() {
               </div>
             )}
 
-            <GoalBar rewards={rewards} heroCoins={heroCoins} />
+            <GoalBar rewards={rewards} heroCoins={heroCoins} points={points} showCoins={showCoins} />
 
             <RestitutionKidCard />
 
@@ -417,6 +443,8 @@ export default function DashboardPage() {
                 childProfiles={childProfiles}
                 activeChildId={activeChildId}
                 heroCoins={heroCoins}
+                points={points}
+                showCoins={showCoins}
                 onSelectChild={selectChild}
                 sendGift={sendGift}
               />

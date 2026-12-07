@@ -191,3 +191,45 @@ describe("migrateState — §13 birthYear (JSONB document, không migration prod
     expect(createInitialState({}).birthYear).toBe(null);
   });
 });
+
+describe("migrateState — P0 bảo toàn dữ liệu kế hoạch & TKB qua reload", () => {
+  test("giữ nguyên tomorrowPlan, timetable, todayReview, remindersToday sau migrate", () => {
+    const samplePlan = {
+      targetDate: "2026-12-08",
+      focusTaskId: "t1",
+      items: [{ taskId: "t1", title: "Đọc sách", isMandatory: false }],
+      anchor: "Sau ăn tối",
+      firstStep: "Mở sách",
+      createdAt: 1700000000000,
+    };
+    const sampleTimetable = {
+      version: 1,
+      enabled: true,
+      subjects: { toan: { id: "toan", name: "Toán", hasHomework: true, needsPrep: true } },
+      week: { mon: ["toan"], tue: [], wed: [], thu: [], fri: [], sat: [], sun: [] },
+    };
+    const sampleReview = { mood: "good", at: 1700000000000 };
+
+    const out = migrateState({
+      stateVersion: STATE_VERSION,
+      charName: "Bo",
+      tomorrowPlan: samplePlan,
+      timetable: sampleTimetable,
+      todayReview: sampleReview,
+      remindersToday: 2,
+    });
+
+    expect(out.tomorrowPlan).toEqual(samplePlan);
+    expect(out.timetable).toEqual(sampleTimetable);
+    expect(out.todayReview).toEqual(sampleReview);
+    expect(out.remindersToday).toBe(2);
+  });
+
+  test("state cũ thiếu 4 field trên → điền default an toàn (null/0)", () => {
+    const out = migrateState({ stateVersion: STATE_VERSION, charName: "Bo" });
+    expect(out.tomorrowPlan).toBeNull();
+    expect(out.timetable).toBeNull();
+    expect(out.todayReview).toBeNull();
+    expect(out.remindersToday).toBe(0);
+  });
+});
