@@ -35,7 +35,9 @@ import * as weekly10System from "@/lib/game/weekly10";
 import {
   dispatchWeekly10Action,
   dispatchParentTasksSync,
+  dispatchDailyReset,
   mergeCommittedWeekly10State,
+  mergeCommittedTasksPatch,
   mergeRealtimeRemoteState,
 } from "@/lib/game/weekly10Persistence";
 import { buildPresetTasks, buildTimetableRoutineTasks, normalizeSchedule } from "@/lib/game/routine";
@@ -331,21 +333,47 @@ export function GameProvider({ children }) {
     return () => clearInterval(interval);
   }, [state?.isTimerActive, state?.timerEndTime]);
 
-  // ---------------- Automatic daily reset (P1-03: unified Asia/Ho_Chi_Minh dateKey) ----------------
+  // ---------------- Automatic daily reset (P0-01 C5 + P1-03: unified Asia/Ho_Chi_Minh + server RPC) ----------------
   useEffect(() => {
-    if (!isLoaded || !state) return;
+    if (!isLoaded || !state || !activeChildId) return;
+    if (loadedChildRef.current !== activeChildId) return;
     const todayStr = weekly10System.vnDateKey(new Date());
     if (state.lastResetDate && state.lastResetDate !== todayStr) {
-      setState((prev) => ({
-        // newDate = new Date() (ngày mới) → nguồn "thứ hôm nay" cho nhiệm vụ Thời khóa biểu
-        ...economy.resetDailyTasks(prev, Math.random, prev.lastResetDate, new Date()),
+      const resetState = {
+        ...economy.resetDailyTasks(state, Math.random, state.lastResetDate, new Date()),
         lastResetDate: todayStr,
-      }));
+      };
+      if (isCloudChild && supabase && activeChildId !== DEMO_CHILD_ID) {
+        const reqChildId = activeChildId;
+        const reqGen = sessionGenRef.current;
+        dispatchDailyReset({
+          supabase,
+          isCloudChild: true,
+          childId: reqChildId,
+          prevState: state,
+          resetState,
+          eventId: `daily_reset_${todayStr}`,
+        }).then((res) => {
+          if (activeChildIdRef.current !== reqChildId || sessionGenRef.current !== reqGen) return;
+          if (res.result?.success && res.committedPatch) {
+            setState((latest) =>
+              mergeCommittedTasksPatch(latest, res.committedPatch, {
+                expectedChildId: reqChildId,
+                currentChildId: activeChildIdRef.current,
+                expectedGen: reqGen,
+                currentGen: sessionGenRef.current,
+              })
+            );
+          }
+        });
+      } else {
+        setState((prev) => (prev ? { ...economy.resetDailyTasks(prev, Math.random, prev.lastResetDate, new Date()), lastResetDate: todayStr } : prev));
+      }
     } else if (!state.lastResetDate) {
-      setState((prev) => ({ ...prev, lastResetDate: todayStr }));
+      setState((prev) => (prev ? { ...prev, lastResetDate: todayStr } : prev));
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isLoaded, state?.lastResetDate]);
+  }, [isLoaded, state?.lastResetDate, activeChildId, isCloudChild, supabase]);
 
   // ---------------- Helpers ----------------
   /** Field setter that supports both value and functional updater. */
@@ -851,21 +879,27 @@ export function GameProvider({ children }) {
 
       if (synced.result?.success && synced.committedPatch) {
         if (isCloudChild) cloudRowExistsRef.current = true;
-        setState((latest) => {
-          if (!latest) return latest;
-          if (activeChildIdRef.current !== reqChildId || sessionGenRef.current !== reqGen) return latest;
-          return { ...latest, ...synced.committedPatch };
-        });
+        setState((latest) =>
+          mergeCommittedTasksPatch(latest, synced.committedPatch, {
+            expectedChildId: reqChildId,
+            currentChildId: activeChildIdRef.current,
+            expectedGen: reqGen,
+            currentGen: sessionGenRef.current,
+          })
+        );
         if (onSuccess) onSuccess(computed.result);
         return { ...(computed.result || {}), ...synced.result, success: true };
       }
 
       if (synced.syncedFromServer && synced.conflictPatch) {
-        setState((latest) => {
-          if (!latest) return latest;
-          if (activeChildIdRef.current !== reqChildId || sessionGenRef.current !== reqGen) return latest;
-          return { ...latest, ...synced.conflictPatch };
-        });
+        setState((latest) =>
+          mergeCommittedTasksPatch(latest, synced.conflictPatch, {
+            expectedChildId: reqChildId,
+            currentChildId: activeChildIdRef.current,
+            expectedGen: reqGen,
+            currentGen: sessionGenRef.current,
+          })
+        );
       }
       if (synced.result?.error === "UNAUTHORIZED_PARENT_PIN") {
         parentSessionPinRef.current = "";
@@ -1305,41 +1339,43 @@ export function GameProvider({ children }) {
     setState((prev) => (prev ? { ...prev, lastJourneyCompleted: null } : prev));
   }, []);
 
-  // ---------------- P0: Hoàn tất Setup Wizard nguyên tử (bỏ 11 task rác) ----------------
+  // ---------------- P0 + P1-01 (C5): Hoàn tất Setup Wizard nguyên tử — CHỈ dùng pinOverride, KHÔNG lưu PIN vào phiên ----------------
   const applyOnboardingSetup = useCallback(
-    (opts = {}) => {
+    async (opts = {}) => {
       const { parentPin: setupPin, ...setupOpts } = opts || {};
-      if (setupPin && typeof setupPin === "string") {
-        parentSessionPinRef.current = setupPin;
-      }
-      return commitParentTasksMutation(
-        (prev) => {
-          const { state: next, result } = applyOnboardingSetupPure(prev, setupOpts);
-          if (!result.success) return { abort: true, result };
-          return {
-            nextTasks: next.tasks,
-            extraState: {
-              journey: next.journey,
-              rewards: next.rewards,
-              parentConfig: next.parentConfig,
-              allowance: next.allowance,
-              onboardingCompleted: next.onboardingCompleted,
-              birthYear: next.birthYear,
-              pets: next.pets,
-              activePet: next.activePet,
-            },
-            result,
-          };
-        },
-        {
-          pinOverride: setupPin || null,
-          initialState: stateRef.current,
-          onSuccess: () => {
-            playSound("reward");
-            fireConfetti({ particleCount: 70, spread: 60, colors: ["#2E7D32", "#4CAF50", "#D97706"] });
+      try {
+        return await commitParentTasksMutation(
+          (prev) => {
+            const { state: next, result } = applyOnboardingSetupPure(prev, setupOpts);
+            if (!result.success) return { abort: true, result };
+            return {
+              nextTasks: next.tasks,
+              extraState: {
+                journey: next.journey,
+                rewards: next.rewards,
+                parentConfig: next.parentConfig,
+                allowance: next.allowance,
+                onboardingCompleted: next.onboardingCompleted,
+                birthYear: next.birthYear,
+                pets: next.pets,
+                activePet: next.activePet,
+              },
+              result,
+            };
           },
-        }
-      );
+          {
+            pinOverride: setupPin || null,
+            initialState: stateRef.current,
+            onSuccess: () => {
+              playSound("reward");
+              fireConfetti({ particleCount: 70, spread: 60, colors: ["#2E7D32", "#4CAF50", "#D97706"] });
+            },
+          }
+        );
+      } finally {
+        // P1-01: Tuyệt đối không giữ PIN onboarding trong bộ nhớ khi chuyển sang màn Con /dashboard
+        parentSessionPinRef.current = "";
+      }
     },
     [commitParentTasksMutation]
   );

@@ -27,6 +27,10 @@ export default function FamilyPage() {
   } = useAuth();
 
   const [errorMessage, setErrorMessage] = useState("");
+  const [deleteTarget, setDeleteTarget] = useState(null); // P1-02 (C5): PIN confirmation modal for cloud child deletion
+  const [deletePin, setDeletePin] = useState("");
+  const [deleteError, setDeleteError] = useState("");
+  const [deleting, setDeleting] = useState(false);
 
   if (!authLoaded) {
     return (
@@ -44,13 +48,43 @@ export default function FamilyPage() {
     router.push("/dashboard");
   };
 
-  const handleDelete = async (childId) => {
+  const handleDelete = async (child) => {
+    const isCloudProfile = cloudEnabled && user && !String(child.id).startsWith("local_");
+    if (isCloudProfile) {
+      setDeleteTarget(child);
+      setDeletePin("");
+      setDeleteError("");
+      return;
+    }
     if (!confirm(t("children.deleteConfirm"))) return;
-    const res = await deleteChild(childId);
+    const res = await deleteChild(child.id);
     if (!res.success) {
       setErrorMessage(res.error || t("common.error"));
       setTimeout(() => setErrorMessage(""), 4000);
     }
+  };
+
+  const handleConfirmCloudDelete = async (e) => {
+    e.preventDefault();
+    if (!deleteTarget) return;
+    if (deletePin.trim().length < 4) {
+      setDeleteError("Bố mẹ nhập mã PIN (tối thiểu 4 số) để xác nhận xóa hồ sơ.");
+      return;
+    }
+    setDeleting(true);
+    setDeleteError("");
+    const res = await deleteChild(deleteTarget.id, deletePin.trim());
+    setDeleting(false);
+    if (!res.success) {
+      setDeleteError(
+        res.error === "UNAUTHORIZED_PARENT_PIN"
+          ? "Mã PIN bố mẹ chưa đúng (hoặc đang tạm khóa 5 phút do nhập sai nhiều lần)."
+          : res.error || t("common.error")
+      );
+      return;
+    }
+    setDeletePin("");
+    setDeleteTarget(null);
   };
 
   return (
@@ -156,7 +190,7 @@ export default function FamilyPage() {
               {t("children.play")}
             </button>
             <button
-              onClick={() => handleDelete(child.id)}
+              onClick={() => handleDelete(child)}
               className="text-terracotta hover:text-red-700 text-sm p-1"
               title={t("children.delete")}
             >
@@ -206,6 +240,61 @@ export default function FamilyPage() {
         >
           👑 {t("premium.title")}
         </button>
+      )}
+
+      {/* P1-02 (C5): PIN confirmation modal for deleting a cloud child profile */}
+      {deleteTarget && (
+        <div className="fixed inset-0 z-50 bg-black/45 flex items-center justify-center p-4">
+          <form
+            onSubmit={handleConfirmCloudDelete}
+            className="w-full max-w-sm bg-white border border-sand rounded-2xl p-5 space-y-3.5 shadow-xl"
+          >
+            <h2 className="text-base font-bold text-forest-dark">
+              Xóa hồ sơ &ldquo;{deleteTarget.name}&rdquo;?
+            </h2>
+            <p className="text-xs text-gray-500 leading-relaxed">
+              {t("children.deleteConfirm")} Nhập mã PIN bố mẹ để xác nhận thao tác này.
+            </p>
+            <input
+              type="password"
+              inputMode="numeric"
+              autoFocus
+              value={deletePin}
+              onChange={(e) => {
+                setDeletePin(e.target.value);
+                setDeleteError("");
+              }}
+              placeholder="Nhập mã PIN bố mẹ..."
+              className="w-full min-h-tap bg-sand-light border border-sand rounded-xl px-3.5 text-sm text-forest-dark"
+            />
+            {deleteError && (
+              <p className="text-xs font-semibold text-terracotta bg-rose-50 border border-red-100 rounded-xl px-3 py-2">
+                {deleteError}
+              </p>
+            )}
+            <div className="flex gap-2">
+              <button
+                type="button"
+                disabled={deleting}
+                onClick={() => {
+                  setDeleteTarget(null);
+                  setDeletePin("");
+                  setDeleteError("");
+                }}
+                className="flex-1 min-h-tap bg-white border border-sand text-gray-600 text-xs font-bold rounded-xl"
+              >
+                Hủy
+              </button>
+              <button
+                type="submit"
+                disabled={deleting}
+                className="flex-1 min-h-tap bg-terracotta text-white text-xs font-bold rounded-xl disabled:opacity-50"
+              >
+                {deleting ? "Đang xóa..." : "Xác nhận xóa"}
+              </button>
+            </div>
+          </form>
+        </div>
       )}
     </div>
   );

@@ -8,6 +8,7 @@ import {
   dispatchWeekly10Action,
   dispatchParentTasksSync,
   mergeCommittedWeekly10State,
+  mergeCommittedTasksPatch,
   mergeRealtimeRemoteState,
 } from "@/lib/game/weekly10Persistence";
 import { migrateState } from "@/lib/game/migrate";
@@ -356,6 +357,117 @@ describe("Candidate 5 — Mandatory Real PostgreSQL 18 Full 21-Migration Chain I
     `);
     const staleGrowth = await dispatchOnRealPg({ childId: child3, action: "record_independent_day", expectedRevision: 1, eventId: "e_ind_yest" });
     expect(staleGrowth).toMatchObject({ ok: false, error: "TASKS_NOT_ALL_DONE" });
+
+    // 4. P0-01 (C5): Daily Reset trên DB thật (KHÔNG cần PIN) — TKB ngày mới, tốt nghiệp thói quen (>=14 ngày), chuyển giai đoạn Lộ trình,
+    //    VÀ giữ nguyên bổn phận thường ngày nếu payload cố tình bỏ sót!
+    const syncLifecycle = await dispatchOnRealPg({
+      childId: child3,
+      action: "sync_parent_tasks",
+      payload: {
+        timetable: { subjects: { s1: { id: "s1", name: "Toán" } }, schedule: { mon: ["s1"] } },
+        journey: { id: "j_study", week: 1 },
+        tasks: [
+          { id: "tk_keep", title: "Dọn bàn", enabled: true, completed: false, habitStreak: 3, schedule: { type: "daily" } },
+          { id: "tk_grad", title: "Đánh răng", enabled: true, completed: false, habitStreak: 13, schedule: { type: "daily" } },
+          { id: "tt_old", title: "Toán hôm qua", source: "timetable", enabled: true, completed: false, schedule: { type: "daily" } },
+          { id: "j_w1", title: "Lộ trình tuần 1", journeyId: "j_study", enabled: true, completed: false, schedule: { type: "daily" } },
+        ],
+      },
+      expectedRevision: 3,
+      eventId: "e_seed_lifecycle",
+      pin: VALID_PIN,
+    });
+    expect(syncLifecycle.ok).toBe(true);
+    expect(syncLifecycle.tasksRevision).toBe(4);
+
+    // Đánh dấu hôm qua đã hoàn thành tk_keep & tk_grad (13 + 1 = 14 → tốt nghiệp) và đặt lastResetDate = yesterday
+    runSqlSync(`
+      update public.game_states
+      set state = jsonb_set(
+        jsonb_set(
+          jsonb_set(state, '{lastResetDate}', '"${yesterday}"'::jsonb, true),
+          '{tasks,0,completed}', 'true'::jsonb, true
+        ),
+        '{tasks,1,completed}', 'true'::jsonb, true
+      )
+      where child_id = '${child3}'::uuid;
+    `);
+
+    // Gọi apply_daily_reset KHÔNG CẦN PIN:
+    // - Cố tình bỏ tk_keep khỏi payload (test server tự giữ bổn phận của Bố Mẹ!)
+    // - Bỏ tk_grad (đủ 14 ngày → được phép tốt nghiệp!)
+    // - Sinh tt_new (cố tình nhét completed=true → server ép false!) & j_w2 (chuyển lộ trình tuần 2)
+    const dailyReset = await dispatchOnRealPg({
+      childId: child3,
+      action: "apply_daily_reset",
+      payload: {
+        journey: { id: "j_study", week: 2 },
+        graduatedHabits: [{ title: "Đánh răng", days: 14 }],
+        tasks: [
+          { id: "tt_new", title: "Văn hôm nay", source: "timetable", enabled: true, completed: true, schedule: { type: "daily" } },
+          { id: "j_w2", title: "Lộ trình tuần 2", journeyId: "j_study", enabled: true, completed: false, schedule: { type: "daily" } },
+        ],
+      },
+      expectedRevision: 4,
+      eventId: "e_daily_reset_1",
+      pin: null,
+    });
+    expect(dailyReset.ok).toBe(true);
+    expect(dailyReset.lastResetDate).toBe(today);
+    expect(dailyReset.tasksRevision).toBe(5);
+
+    const afterDaily = JSON.parse(runSqlSync(`select state::text from public.game_states where child_id = '${child3}'::uuid;`));
+    const taskIdsAfterDaily = afterDaily.tasks.map((t) => t.id);
+    expect(taskIdsAfterDaily).toContain("tk_keep"); // Server bảo vệ bổn phận thường ngày!
+    expect(taskIdsAfterDaily).not.toContain("tk_grad"); // Đã tốt nghiệp (>=14 ngày)!
+    expect(taskIdsAfterDaily).not.toContain("tt_old");
+    expect(taskIdsAfterDaily).toContain("tt_new"); // TKB ngày mới đã lưu!
+    expect(taskIdsAfterDaily).not.toContain("j_w1");
+    expect(taskIdsAfterDaily).toContain("j_w2"); // Lộ trình tuần 2 đã chuyển!
+    expect(afterDaily.journey).toMatchObject({ id: "j_study", week: 2 });
+    expect(afterDaily.tasks.every((t) => t.completed === false && t.completedDate === "")).toBe(true);
+
+    // Gọi lại apply_daily_reset lần 2 trong cùng ngày → noop (chống lạm dụng)
+    const dailyReset2 = await dispatchOnRealPg({
+      childId: child3,
+      action: "apply_daily_reset",
+      payload: { tasks: [] },
+      expectedRevision: 5,
+      eventId: "e_daily_reset_2",
+      pin: null,
+    });
+    expect(dailyReset2).toMatchObject({ ok: true, noop: true, lastResetDate: today });
+
+    // 5. P0-02 (C5): Thiết bị Con chạy stale .upsert() autosave (timetable=null, journey=null, lastResetDate='2020-01-01')
+    //    sau khi Bố Mẹ đã cấu hình → Trigger khóa ĐỒNG NHẤT timetable, journey, lastResetDate, tasks & tasksRevision!
+    await runAsAuthenticated(`
+      insert into public.game_states (child_id, state, updated_at)
+      values ('${child3}'::uuid, '{"timetable":null,"journey":null,"lastResetDate":"2020-01-01","tasksRevision":0,"tasks":[]}'::jsonb, now())
+      on conflict (child_id) do update set state = excluded.state, updated_at = excluded.updated_at;
+    `);
+    const afterStaleAutosave = JSON.parse(runSqlSync(`select state::text from public.game_states where child_id = '${child3}'::uuid;`));
+    expect(afterStaleAutosave.tasksRevision).toBe(5);
+    expect(afterStaleAutosave.lastResetDate).toBe(today);
+    expect(afterStaleAutosave.timetable).toMatchObject({ subjects: { s1: { name: "Toán" } } });
+    expect(afterStaleAutosave.journey).toMatchObject({ id: "j_study", week: 2 });
+    expect(afterStaleAutosave.tasks.map((t) => t.id)).toEqual(taskIdsAfterDaily);
+
+    // 6. P1-01 (C5): Partial failure onboarding retry — sau khi PIN đã tồn tại, set_parent_pin(pin, null) trả false
+    //    nhưng verify_parent_pin(pin) trả true và retry sync_parent_tasks bằng pinOverride thành công!
+    const retrySetNull = await runAsAuthenticated(`select public.set_parent_pin('${VALID_PIN}', null)::text;`);
+    expect(retrySetNull).toBe("false");
+    const retryVerify = await runAsAuthenticated(`select public.verify_parent_pin('${VALID_PIN}')::text;`);
+    expect(retryVerify).toBe("true");
+    const retrySync = await dispatchOnRealPg({
+      childId: child3,
+      action: "sync_parent_tasks",
+      payload: { tasks: afterStaleAutosave.tasks },
+      expectedRevision: 5,
+      eventId: "e_onboard_retry",
+      pin: VALID_PIN,
+    });
+    expect(retrySync.ok).toBe(true);
+    expect(retrySync.tasksRevision).toBe(6);
   });
 
   test("P1-03 (R05 A -> B -> A trong 10s) + P1-02 (Multi-week unsettledWeeks[] & Khóa Thẻ Tích Ô cam kết tuần cũ) + Concurrency tuần 53", async () => {
@@ -667,5 +779,29 @@ describe("P0-01 & P0-02 — Cross-Child RPC Guard, Realtime Guard & Stale Payloa
     expect(conflict.syncedFromServer).toBe(true);
     expect(conflict.conflictPatch).toMatchObject({ tasksRevision: 5, tasks: [{ id: "server_task" }] });
     expect(conflict.result.error).toBe("CONFLICT_STALE_TASKS_REVISION");
+
+    // P0-02 (C5): mergeCommittedTasksPatch từ chối patch có tasksRevision cũ hơn & từ chối cross-child
+    const curState = { charName: "Bống", tasksRevision: 5, tasks: [{ id: "new" }] };
+    const rejectedOldRev = mergeCommittedTasksPatch(
+      curState,
+      { tasksRevision: 4, tasks: [{ id: "old" }] },
+      { expectedChildId: "A", currentChildId: "A", expectedGen: 1, currentGen: 1 }
+    );
+    expect(rejectedOldRev).toBe(curState);
+
+    const rejectedCrossChild = mergeCommittedTasksPatch(
+      curState,
+      { tasksRevision: 6, tasks: [{ id: "from_other" }] },
+      { expectedChildId: "A", currentChildId: "B", expectedGen: 1, currentGen: 2 }
+    );
+    expect(rejectedCrossChild).toBe(curState);
+
+    const acceptedNewRev = mergeCommittedTasksPatch(
+      curState,
+      { tasksRevision: 6, tasks: [{ id: "v6" }] },
+      { expectedChildId: "A", currentChildId: "A", expectedGen: 1, currentGen: 1 }
+    );
+    expect(acceptedNewRev.tasksRevision).toBe(6);
+    expect(acceptedNewRev.tasks[0].id).toBe("v6");
   });
 });

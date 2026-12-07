@@ -40,6 +40,106 @@ export function mergeCommittedWeekly10State(
 }
 
 /**
+ * P0-02 (C5): Pure guard khi merge committedPatch / conflictPatch của cấu hình kế hoạch (tasks/timetable/journey).
+ * Từ chối nếu hồ sơ trẻ/generation đã đổi HOẶC patch mang `tasksRevision` cũ hơn state hiện tại.
+ */
+export function mergeCommittedTasksPatch(
+  currentState,
+  patch,
+  { expectedChildId, currentChildId, expectedGen, currentGen } = {}
+) {
+  if (!currentState || !patch || typeof patch !== "object") return currentState;
+  if (expectedChildId !== currentChildId || expectedGen !== currentGen) return currentState;
+  const curTasksRev = Number.isInteger(currentState.tasksRevision) ? currentState.tasksRevision : 0;
+  const nextTasksRev = Number.isInteger(patch.tasksRevision) ? patch.tasksRevision : -1;
+  if (nextTasksRev < curTasksRev) return currentState;
+  return { ...currentState, ...patch };
+}
+
+/**
+ * P0-01 (C5): Gửi daily reset (timetable mới, habit graduation >=14 ngày, chuyển giai đoạn lộ trình)
+ * lên server RPC `apply_daily_reset` (không cần PIN, tối đa 1 lần/ngày VN).
+ */
+export async function dispatchDailyReset({
+  supabase,
+  isCloudChild,
+  childId,
+  prevState,
+  resetState,
+  eventId,
+}) {
+  if (!prevState || !resetState) {
+    return { result: { success: false, error: "NO_STATE" } };
+  }
+
+  const curTasksRev = Number.isInteger(prevState.tasksRevision) ? prevState.tasksRevision : 0;
+  if (!isCloudChild || !supabase) {
+    return {
+      committedPatch: { ...resetState, tasksRevision: curTasksRev + 1 },
+      result: { success: true, tasksRevision: curTasksRev + 1 },
+    };
+  }
+
+  const payload = {
+    tasks: resetState.tasks,
+    streak: resetState.streak,
+    streakFreezes: resetState.streakFreezes,
+    lastFreezeUsed: resetState.lastFreezeUsed,
+    history: resetState.history,
+    graduatedHabits: resetState.graduatedHabits,
+    lastGraduation: resetState.lastGraduation,
+    journey: resetState.journey,
+    journeysCompleted: resetState.journeysCompleted,
+    lastJourneyCompleted: resetState.lastJourneyCompleted,
+    allowance: resetState.allowance,
+    energy: resetState.energy,
+    rewards: resetState.rewards,
+    pets: resetState.pets,
+    bossHp: resetState.bossHp,
+    bossDefeated: resetState.bossDefeated,
+    parentConfig: resetState.parentConfig,
+  };
+
+  const { data, error } = await supabase.rpc("weekly10_dispatch", {
+    p_child_id: childId,
+    p_action: "apply_daily_reset",
+    p_payload: payload,
+    p_expected_revision: curTasksRev,
+    p_event_id: eventId || "",
+    p_parent_pin: null,
+  });
+
+  if (error) {
+    return { result: { success: false, error: "RPC_TRANSPORT_ERROR", message: error.message } };
+  }
+  if (!data?.ok) {
+    return { result: { success: false, error: data?.error || "RPC_REJECTED" } };
+  }
+
+  const nextTasksRev = Number.isInteger(data.tasksRevision) ? data.tasksRevision : curTasksRev;
+  if (data.noop) {
+    return {
+      committedPatch: {
+        lastResetDate: data.lastResetDate,
+        tasks: Array.isArray(data.tasks) ? data.tasks : prevState.tasks,
+        tasksRevision: nextTasksRev,
+      },
+      result: { success: true, noop: true, tasksRevision: nextTasksRev },
+    };
+  }
+
+  return {
+    committedPatch: {
+      ...resetState,
+      lastResetDate: data.lastResetDate || resetState.lastResetDate,
+      tasks: Array.isArray(data.tasks) ? data.tasks : resetState.tasks,
+      tasksRevision: nextTasksRev,
+    },
+    result: { success: true, committedByServer: true, tasksRevision: nextTasksRev },
+  };
+}
+
+/**
  * P0-02 (C4): Pure guard cho Realtime postgres_changes payload.
  * - Từ chối ngay nếu sự kiện thuộc hồ sơ trẻ/generation khác (bé A đến muộn sau khi đổi sang bé B).
  * - Từ chối nếu savedAt không mới hơn lần ghi cuối.

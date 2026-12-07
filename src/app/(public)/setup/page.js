@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useRef } from "react";
 import { useRouter } from "next/navigation";
 import { useGame } from "@/context/GameState";
 import { useAuth } from "@/context/AuthContext";
@@ -118,7 +118,8 @@ function CapabilityRow({ label, options, value, onChange }) {
 export default function SetupWizardPage() {
   const router = useRouter();
   const { isLoaded, charName, birthYear, setParentPin, applyOnboardingSetup } = useGame();
-  const { authLoaded, activeChildId, isDemo, isCloudChild, changeParentPin, uiMode } = useAuth();
+  const { authLoaded, activeChildId, isDemo, isCloudChild, changeParentPin, verifyParentPin, uiMode } = useAuth();
+  const savedServerPinRef = useRef(""); // P1-01 (C5): supports retry after partial failure without re-calling set_parent_pin(pin, null)
 
   const [step, setStep] = useState(1);
   const initialAgeBand = uiMode === "teen" ? "13-15" : "7-9";
@@ -212,14 +213,30 @@ export default function SetupWizardPage() {
       setPinError("Hai mã PIN không khớp nhau!");
       return;
     }
-    // First-time PIN: cloud children set it server-side (no old PIN needed yet —
-    // the RPC only requires one once a hash already exists); local/offline
-    // children keep the client-side field (approved offline fallback).
+    // P1-01 (C5): Hỗ trợ retry an toàn sau partial failure (đã đặt PIN thành công nhưng RPC onboarding bị lỗi mạng).
     if (isCloudChild) {
-      const result = await changeParentPin(pin1, null);
-      if (!result.success) {
-        setPinError("Không thể lưu mã PIN, thử lại nhé!");
-        return;
+      if (savedServerPinRef.current) {
+        if (savedServerPinRef.current !== pin1) {
+          const changed = await changeParentPin(pin1, savedServerPinRef.current);
+          if (!changed.success) {
+            setPinError("Không thể cập nhật mã PIN mới, thử lại nhé!");
+            return;
+          }
+          savedServerPinRef.current = pin1;
+        }
+      } else {
+        const result = await changeParentPin(pin1, null);
+        if (result.success) {
+          savedServerPinRef.current = pin1;
+        } else {
+          // Trường hợp tài khoản đã có PIN sẵn (hoặc reload sau partial failure) và bố mẹ nhập đúng PIN đó
+          const alreadyValid = await verifyParentPin(pin1);
+          if (!alreadyValid) {
+            setPinError("Không thể lưu mã PIN (hoặc mã PIN chưa khớp mã đã thiết lập trước đó), thử lại nhé!");
+            return;
+          }
+          savedServerPinRef.current = pin1;
+        }
       }
     } else {
       setParentPin(pin1);
