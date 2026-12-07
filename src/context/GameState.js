@@ -31,6 +31,8 @@ import { applyTaskEdit, toInt } from "@/lib/game/taskEdit";
 import * as journeySystem from "@/lib/game/journeys";
 import { applyOnboardingSetup as applyOnboardingSetupPure } from "@/lib/game/onboarding";
 import { generateTimetableTasks } from "@/lib/game/timetable";
+import * as weekly10System from "@/lib/game/weekly10";
+import { buildPresetTasks, buildTimetableRoutineTasks, normalizeSchedule } from "@/lib/game/routine";
 import { deliverGiftToSibling } from "@/lib/siblingGift";
 import { playSound } from "@/lib/sound";
 
@@ -137,6 +139,15 @@ export function GameProvider({ children }) {
       // still carry the kid perks (kem/đồ chơi) — swap to teen perks on load.
       const reconciled = reconcileRewardsForAge(nextState.rewards, activeChild?.ui_mode);
       if (reconciled.changed) nextState = { ...nextState, rewards: reconciled.rewards };
+
+      // B01 + B02: hợp nhất weekly10 đa thiết bị & lazy-roll tuần mới (không sinh thưởng hồi tố)
+      if (localData?.weekly10 && cloudData?.weekly10) {
+        nextState = {
+          ...nextState,
+          weekly10: weekly10System.reconcileWeekly10State(localData.weekly10, cloudData.weekly10),
+        };
+      }
+      nextState = weekly10System.ensureWeekly10Week(nextState);
 
       loadedChildRef.current = activeChildId;
       setState(nextState);
@@ -312,7 +323,7 @@ export function GameProvider({ children }) {
         if (events?.bossDefeated) {
           setTimeout(() => fireConfetti({ particleCount: 200, spread: 100, origin: { y: 0.5 } }), 300);
         }
-        return next;
+        return weekly10System.recordIndependentDay(next, next.tasks);
       }
 
       playSound("uncomplete");
@@ -338,7 +349,7 @@ export function GameProvider({ children }) {
       };
       outcome = { success: true };
       playSound("coin");
-      return next;
+      return weekly10System.recordIndependentDay(next, next.tasks);
     });
     return outcome;
   }, []);
@@ -720,7 +731,18 @@ export function GameProvider({ children }) {
     `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
 
   const addCustomTask = useCallback(
-    (title, expVal, category, isMandatory = false, pointsVal = 0, energyVal = 0, verifyType = "trust", durationMin = 0, coinReward = 0) => {
+    (
+      title,
+      expVal,
+      category,
+      isMandatory = false,
+      pointsVal = 0,
+      energyVal = 0,
+      verifyType = "trust",
+      durationMin = 0,
+      coinReward = 0,
+      routineOpts = {}
+    ) => {
       setState((prev) => {
         if (!prev) return prev;
         const newTask = {
@@ -738,6 +760,11 @@ export function GameProvider({ children }) {
           verifyType,
           durationMin: verifyType === "focus" ? toInt(durationMin, 1, 10) : undefined,
           coinReward: Math.max(0, parseInt(coinReward) || 0), // Pha E — xu tiêu vặt/task
+          timeBlock: ["morning", "afternoon", "evening", "anytime"].includes(routineOpts?.timeBlock)
+            ? routineOpts.timeBlock
+            : "anytime",
+          schedule: normalizeSchedule(routineOpts?.schedule),
+          enabled: routineOpts?.enabled !== false,
         };
         return { ...prev, tasks: [...prev.tasks, newTask] };
       });
@@ -846,6 +873,172 @@ export function GameProvider({ children }) {
 
   const clearTomorrowPlan = useCallback(() => {
     setState((prev) => (prev ? { ...prev, tomorrowPlan: null } : prev));
+    return { success: true };
+  }, []);
+
+  // ---------------- P1 PA3: Weekly 10 + 1 Thẻ Tích Ô + Routine Planner ----------------
+  const recordWeekly10Violation = useCallback((ruleId) => {
+    let outcome = { success: false };
+    const eventId = makeUniqueId("w10v");
+    setState((prev) => {
+      if (!prev) return prev;
+      const { state: next, result } = weekly10System.recordWeekly10Violation(prev, {
+        ruleId,
+        actor: "parent",
+        eventId,
+      });
+      outcome = result;
+      if (result.success) playSound(result.kind === "deducted" ? "uncomplete" : "complete");
+      return result.success ? next : prev;
+    });
+    return outcome;
+  }, []);
+
+  const undoWeekly10Event = useCallback(() => {
+    let outcome = { success: false };
+    setState((prev) => {
+      if (!prev) return prev;
+      const { state: next, result } = weekly10System.undoLastWeekly10Event(prev, { actor: "parent" });
+      outcome = result;
+      if (result.success) playSound("complete");
+      return result.success ? next : prev;
+    });
+    return outcome;
+  }, []);
+
+  const requestWeekly10Repair = useCallback((slipId) => {
+    let outcome = { success: false };
+    setState((prev) => {
+      if (!prev) return prev;
+      const { state: next, result } = weekly10System.requestWeekly10Repair(prev, { slipId });
+      outcome = result;
+      if (result.success) playSound("complete");
+      return result.success ? next : prev;
+    });
+    return outcome;
+  }, []);
+
+  const approveWeekly10Repair = useCallback(() => {
+    let outcome = { success: false };
+    const eventId = makeUniqueId("w10r");
+    setState((prev) => {
+      if (!prev) return prev;
+      const { state: next, result } = weekly10System.approveWeekly10Repair(prev, { actor: "parent", eventId });
+      outcome = result;
+      if (result.success) {
+        playSound("reward");
+        fireConfetti({ particleCount: 50, spread: 50, colors: ["#2E7D32", "#2E7CD6"] });
+      }
+      return result.success ? next : prev;
+    });
+    return outcome;
+  }, []);
+
+  const rejectWeekly10Repair = useCallback(() => {
+    let outcome = { success: false };
+    setState((prev) => {
+      if (!prev) return prev;
+      const { state: next, result } = weekly10System.rejectWeekly10Repair(prev, { actor: "parent" });
+      outcome = result;
+      return result.success ? next : prev;
+    });
+    return outcome;
+  }, []);
+
+  const settleWeekly10 = useCallback(() => {
+    let outcome = { success: false };
+    const eventId = makeUniqueId("w10s");
+    setState((prev) => {
+      if (!prev) return prev;
+      const { state: next, result } = weekly10System.settleWeekly10(prev, { actor: "parent", eventId });
+      outcome = result;
+      if (result.success) {
+        playSound("reward");
+        fireConfetti({ particleCount: 70, spread: 60, colors: ["#2E7D32", "#E8A13A"] });
+      }
+      return result.success ? next : prev;
+    });
+    return outcome;
+  }, []);
+
+  const claimWeekly10StampCard = useCallback(() => {
+    let outcome = { success: false };
+    const eventId = makeUniqueId("w10c");
+    setState((prev) => {
+      if (!prev) return prev;
+      const { state: next, result } = weekly10System.claimWeekly10StampCard(prev, { actor: "parent", eventId });
+      outcome = result;
+      if (result.success) {
+        playSound("level-up");
+        fireConfetti({ particleCount: 100, spread: 75, colors: ["#2E7CD6", "#E8A13A", "#2E7D32"] });
+      }
+      return result.success ? next : prev;
+    });
+    return outcome;
+  }, []);
+
+  const startNewWeekly10Week = useCallback(() => {
+    let outcome = { success: false };
+    setState((prev) => {
+      if (!prev) return prev;
+      const { state: next, result } = weekly10System.startNewWeekly10Week(prev, { actor: "parent" });
+      outcome = result;
+      return result.success ? next : prev;
+    });
+    return outcome;
+  }, []);
+
+  const updateWeekly10Config = useCallback((patch, deferToNextWeek = false) => {
+    let outcome = { success: false };
+    setState((prev) => {
+      if (!prev) return prev;
+      const { state: next, result } = weekly10System.updateWeekly10Config(prev, {
+        actor: "parent",
+        patch,
+        deferToNextWeek,
+      });
+      outcome = result;
+      return result.success ? next : prev;
+    });
+    return outcome;
+  }, []);
+
+  const applyRoutinePreset = useCallback((presetId) => {
+    const built = buildPresetTasks(presetId, makeUniqueId("rp"));
+    if (built.length === 0) return { success: false };
+    setState((prev) => {
+      if (!prev) return prev;
+      // Giữ lại task đang chạy thuộc Lộ trình (journeyId) nếu có; thay các việc thói quen hằng ngày bằng mẫu mới
+      const journeyTasks = (prev.tasks || []).filter((t) => Boolean(t.journeyId));
+      return { ...prev, tasks: [...built, ...journeyTasks] };
+    });
+    return { success: true, count: built.length };
+  }, []);
+
+  const importTimetableRoutine = useCallback((text, mode = "split") => {
+    const built = buildTimetableRoutineTasks(text, mode);
+    if (!built.success) return built;
+    setState((prev) => {
+      if (!prev) return prev;
+      const kept = (prev.tasks || []).filter((t) => t.source !== "timetable_routine" && t.source !== "timetable");
+      return { ...prev, timetable: built.timetable, tasks: [...kept, ...built.tasks] };
+    });
+    return { success: true, count: built.tasks.length };
+  }, []);
+
+  const saveCoPlan = useCallback((patch) => {
+    setState((prev) => {
+      if (!prev) return prev;
+      return {
+        ...prev,
+        coPlan: {
+          weekGoal: String(patch?.weekGoal || "").trim().slice(0, 160),
+          studyWindow: String(patch?.studyWindow || "").trim().slice(0, 40),
+          playWindow: String(patch?.playWindow || "").trim().slice(0, 40),
+          updatedAt: Date.now(),
+        },
+      };
+    });
     return { success: true };
   }, []);
 
@@ -1121,6 +1314,20 @@ export function GameProvider({ children }) {
         tomorrowPlan: s.tomorrowPlan || null,
         saveTomorrowPlan,
         clearTomorrowPlan,
+        weekly10: s.weekly10 || weekly10System.createDefaultWeekly10(),
+        coPlan: s.coPlan || null,
+        recordWeekly10Violation,
+        undoWeekly10Event,
+        requestWeekly10Repair,
+        approveWeekly10Repair,
+        rejectWeekly10Repair,
+        settleWeekly10,
+        claimWeekly10StampCard,
+        startNewWeekly10Week,
+        updateWeekly10Config,
+        applyRoutinePreset,
+        importTimetableRoutine,
+        saveCoPlan,
         timetable: s.timetable || null,
         setTimetable,
         journey: s.journey || null,
@@ -1223,6 +1430,18 @@ export function GameProvider({ children }) {
       clearTaskRescue,
       saveTomorrowPlan,
       clearTomorrowPlan,
+      recordWeekly10Violation,
+      undoWeekly10Event,
+      requestWeekly10Repair,
+      approveWeekly10Repair,
+      rejectWeekly10Repair,
+      settleWeekly10,
+      claimWeekly10StampCard,
+      startNewWeekly10Week,
+      updateWeekly10Config,
+      applyRoutinePreset,
+      importTimetableRoutine,
+      saveCoPlan,
       confirmScaffoldLevelUp,
       submitDailyReview,
       setTimetable,

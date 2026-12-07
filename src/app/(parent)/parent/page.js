@@ -15,7 +15,7 @@ import { KeyRound, CheckCircle2, BarChart3, Target, Settings } from "lucide-reac
 const TABS = [
   { id: "approval", label: "Duyệt", Icon: CheckCircle2 },
   { id: "week", label: "Tuần", Icon: BarChart3 },
-  { id: "manage", label: "Việc & Quà", Icon: Target },
+  { id: "manage", label: "Kế hoạch", Icon: Target },
   { id: "system", label: "Hệ thống", Icon: Settings },
 ];
 
@@ -25,7 +25,9 @@ const TABS = [
  */
 export default function ParentDashboard() {
   const router = useRouter();
-  const { isLoaded, charName, parentPin, pendingCount } = useGame();
+  const { isLoaded, charName, parentPin, pendingCount, weekly10 } = useGame();
+  const approvalBadgeCount =
+    pendingCount + (weekly10?.pendingRepair ? 1 : 0) + (weekly10?.stampCard?.readyToClaim ? 1 : 0);
   const { isCloudChild, verifyParentPin, resetParentPin } = useAuth();
 
   const [isAuthenticated, setIsAuthenticated] = useState(false);
@@ -261,9 +263,9 @@ export default function ParentDashboard() {
             >
               <tab.Icon size={16} />
               {tab.label}
-              {tab.id === "approval" && pendingCount > 0 && (
-                <span className="absolute -top-1 -right-1 bg-terracotta text-white text-[10px] font-black min-w-[18px] h-[18px] px-1 rounded-full flex items-center justify-center">
-                  {pendingCount}
+              {tab.id === "approval" && approvalBadgeCount > 0 && (
+                <span className="absolute -top-1 -right-1 bg-terracotta text-white text-[10px] font-bold min-w-[18px] h-[18px] px-1 rounded-full flex items-center justify-center">
+                  {approvalBadgeCount}
                 </span>
               )}
             </button>

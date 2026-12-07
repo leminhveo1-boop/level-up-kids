@@ -5,6 +5,10 @@
  * phép sửa; field lạ bị bỏ qua. Ép kiểu số an toàn (không cho âm/không NaN).
  */
 
+import { normalizeSchedule } from "./routine";
+
+const VALID_TIME_BLOCKS = new Set(["morning", "afternoon", "evening", "anytime"]);
+
 /** category → statKey (khớp addCustomTask trong GameState). */
 export const TASK_STAT_KEY_MAP = {
   strength: "strength",
@@ -69,6 +73,11 @@ export function applyTaskEdit(task, patch, statKeyMap = TASK_STAT_KEY_MAP) {
   // GĐ0 North Star: cờ "quan trọng" + hạn (phụ huynh gắn để đo việc con tự khởi động).
   if (p.importance != null) next.importance = !!p.importance;
   if (p.dueDate !== undefined) next.dueDate = p.dueDate === null ? null : String(p.dueDate);
+
+  // P1 Routine Planner: buổi trong ngày, lịch lặp theo thứ & bật/tắt nhanh
+  if (p.timeBlock != null && VALID_TIME_BLOCKS.has(p.timeBlock)) next.timeBlock = p.timeBlock;
+  if (p.schedule !== undefined) next.schedule = normalizeSchedule(p.schedule);
+  if (p.enabled !== undefined) next.enabled = Boolean(p.enabled);
 
   return next;
 }

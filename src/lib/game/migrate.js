@@ -18,6 +18,8 @@ import {
   ALL_DEFAULT_REWARDS,
   reconcilePetRewardCurrency,
 } from "./constants";
+import { normalizeWeekly10 } from "./weekly10";
+import { normalizeTaskRoutine } from "./routine";
 
 // Tỷ giá cũ (động) mà state v1 đã dùng để định giá quà + tích ví:
 // coinRate = topRewardMoneyVnd / (250 × topRewardEffortDays). Default = 500000/(250×14) ≈ 142.86đ/xu.
@@ -79,7 +81,7 @@ export function migrateState(data) {
       next.approval = "auto";
       if (next.earnedPoints === undefined) next.earnedPoints = next.points ?? next.exp ?? 0;
     }
-    return next;
+    return normalizeTaskRoutine(next);
   });
   tasks = dedupeIds(tasks);
 
@@ -185,6 +187,15 @@ export function migrateState(data) {
     timetable: data.timetable || null,
     todayReview: data.todayReview || null,
     remindersToday: Number.isFinite(data.remindersToday) ? Math.max(0, Math.trunc(data.remindersToday)) : 0,
+    weekly10: normalizeWeekly10(data.weekly10),
+    coPlan: data.coPlan && typeof data.coPlan === "object"
+      ? {
+          weekGoal: String(data.coPlan.weekGoal || "").slice(0, 160),
+          studyWindow: String(data.coPlan.studyWindow || "").slice(0, 40),
+          playWindow: String(data.coPlan.playWindow || "").slice(0, 40),
+          updatedAt: Number.isFinite(data.coPlan.updatedAt) ? data.coPlan.updatedAt : 0,
+        }
+      : null,
     savedAt: data.savedAt || 0,
   };
 }

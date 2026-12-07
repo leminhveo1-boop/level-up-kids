@@ -233,3 +233,38 @@ describe("migrateState — P0 bảo toàn dữ liệu kế hoạch & TKB qua rel
     expect(out.remindersToday).toBe(0);
   });
 });
+
+describe("P1 PA3 / B05 — migrateState bảo toàn weekly10, coPlan và idempotent", () => {
+  test("chạy migrateState 2 lần liên tiếp cho kết quả đồng nhất (idempotent) và giữ shares=0 hợp lệ", () => {
+    const raw = {
+      stateVersion: STATE_VERSION,
+      charName: "Bống",
+      points: 45,
+      tasks: [{ id: "t_old", title: "Gấp chăn", exp: 15, category: "discipline" }],
+      weekly10: {
+        weekKey: "2026-W50",
+        shares: 0,
+        rewardMode: "money",
+        moneyMaxVnd: 50000,
+        independentDays: 7,
+      },
+      coPlan: { weekGoal: "Học đúng giờ", studyWindow: "19:30-20:30", playWindow: "17:00-18:00", updatedAt: 1700000000000 },
+    };
+    const once = migrateState(raw);
+    const twice = migrateState(once);
+    expect(once.weekly10.shares).toBe(0);
+    expect(once.weekly10.independentDays).toBe(7);
+    expect(once.tasks[0].timeBlock).toBe("anytime");
+    expect(once.tasks[0].schedule).toEqual({ type: "daily" });
+    expect(once.coPlan.weekGoal).toBe("Học đúng giờ");
+    expect(twice).toEqual(once);
+  });
+
+  test("state cũ chưa từng có weekly10 → khởi tạo mặc định 10/10 và giữ nguyên dữ liệu cũ", () => {
+    const out = migrateState({ stateVersion: STATE_VERSION, charName: "Bo", points: 120, heroCoins: 30 });
+    expect(out.points).toBe(120);
+    expect(out.heroCoins).toBe(30);
+    expect(out.weekly10.shares).toBe(10);
+    expect(out.weekly10.rules.length).toBeGreaterThanOrEqual(3);
+  });
+});

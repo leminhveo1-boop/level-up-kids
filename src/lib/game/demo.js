@@ -5,6 +5,7 @@
 
 import { createInitialState } from "./constants";
 import { generateTimetableTasks } from "./timetable";
+import { createDefaultWeekly10, vnDateKey, vnWeekKey } from "./weekly10";
 
 /** TKB demo: lịch lớp mẫu để khách xem tính năng Thời khóa biểu tự sinh nhiệm vụ. */
 const DEMO_TIMETABLE = {
@@ -152,10 +153,14 @@ export function createDemoState() {
       },
     ],
     tasks: [
-      ...base.tasks.map((t, i) =>
+      ...base.tasks.map((t, i) => {
+        const block = i % 3 === 0 ? "morning" : i % 3 === 1 ? "afternoon" : "evening";
+        const baseWithBlock = { ...t, timeBlock: block, schedule: { type: "daily" }, enabled: true };
         // a few tasks already ticked so buffs light up
-        ["t2", "t3"].includes(t.id) ? { ...t, completed: true, earnedPoints: t.points, earnedEnergy: t.energy } : t
-      ),
+        return ["t2", "t3"].includes(t.id)
+          ? { ...baseWithBlock, completed: true, earnedPoints: t.points, earnedEnergy: t.energy }
+          : baseWithBlock;
+      }),
       {
         id: "j_reading_79_s1_0_demo",
         title: "📚 Tự đọc sách 10 phút",
@@ -170,11 +175,19 @@ export function createDemoState() {
         isMandatory: false,
         verifyType: "focus",
         durationMin: 10,
+        timeBlock: "evening",
+        schedule: { type: "daily" },
+        enabled: true,
         journeyId: "reading_79",
         journeyStage: 1,
       },
       // 📅 nhiệm vụ học tự sinh từ Thời khóa biểu (hôm nay + soạn cho mai)
-      ...generateTimetableTasks(DEMO_TIMETABLE, new Date()),
+      ...generateTimetableTasks(DEMO_TIMETABLE, new Date()).map((t) => ({
+        ...t,
+        timeBlock: "evening",
+        schedule: { type: "weekdays" },
+        enabled: true,
+      })),
     ],
     timetable: DEMO_TIMETABLE,
     inventory: {
@@ -194,6 +207,49 @@ export function createDemoState() {
     encouragements: [
       { id: "demo_msg", text: "Bố mẹ rất tự hào về con! Cố lên nhé chiến binh nhỏ! 💪❤️", read: false },
     ],
+    weekly10: (() => {
+      const baseW = createDefaultWeekly10(new Date(now));
+      const yesterdayKey = vnDateKey(new Date(now - dayMs));
+      const weekKey = vnWeekKey(new Date(now));
+      return {
+        ...baseW,
+        weekKey,
+        shares: 8,
+        rewardMode: "stamp_card",
+        stampCard: { icon: "📚", title: "Chọn 1 cuốn truyện tranh mới", filled: 6, target: 20, readyToClaim: false },
+        independentDays: 12,
+        openSlips: [
+          {
+            id: "demo_slip_1",
+            ruleId: "w10_r1",
+            ruleTitle: "Tắt màn hình đúng giờ quy định",
+            weekKey,
+            dateKey: yesterdayKey,
+            deducted: true,
+            status: "open",
+          },
+          {
+            id: "demo_slip_2",
+            ruleId: "w10_r2",
+            ruleTitle: "Ngồi vào bàn học đúng giờ đã chốt",
+            weekKey,
+            dateKey: yesterdayKey,
+            deducted: true,
+            status: "open",
+          },
+        ],
+        logs: [
+          `${yesterdayKey}: Vi phạm "Tắt màn hình đúng giờ quy định" (-1 phần → 9/10)`,
+          `${yesterdayKey}: Vi phạm "Ngồi vào bàn học đúng giờ đã chốt" (-1 phần → 8/10)`,
+        ],
+      };
+    })(),
+    coPlan: {
+      weekGoal: "Tự giác ngồi vào bàn học lúc 19h30 không cần nhắc",
+      studyWindow: "19:30 – 20:30",
+      playWindow: "17:00 – 18:00",
+      updatedAt: now,
+    },
     lastResetDate: new Date().toLocaleDateString("vi-VN"),
   };
 }

@@ -5,6 +5,7 @@ import { useGame } from "@/context/GameState";
 import MomentCard from "./MomentCard";
 import InsightCard from "./InsightCard";
 import CaregiverShareButton from "./CaregiverShareButton";
+import Weekly10EnforcementCard from "./Weekly10EnforcementCard";
 import { REJECT_REASONS } from "@/lib/game/economy";
 import { getReviewTogetherTasks } from "@/lib/game/rescue";
 import { restitutionEnabled } from "@/lib/game/age";
@@ -127,6 +128,15 @@ export default function ApprovalTab() {
 
   return (
     <div className="space-y-4">
+      {flash && (
+        <p className="text-scale-xs font-bold text-center text-forest bg-forest-light/30 border border-forest/20 rounded-xl p-2.5">
+          {flash}
+        </p>
+      )}
+
+      {/* PA3 — Hành pháp 1 chạm Weekly 10 & Chốt sổ Chủ Nhật */}
+      <Weekly10EnforcementCard showFlash={showFlash} />
+
       {/* C2.2 — Insight điểm-mạnh: ngày mai đã sẵn sàng + quan sát để bố mẹ khen.
           Thay bảng-số phán xét bằng gợi-ý-hành-vi tích cực (T3, ẩn %). */}
       <InsightCard />
@@ -470,12 +480,6 @@ export default function ApprovalTab() {
 
       {/* Thẻ Khoảnh khắc — tri thức đúng-lúc sau 1 phút duyệt (SPEC_APP_LA_CHUYEN_GIA) */}
       <MomentCard />
-
-      {flash && (
-        <p className="text-scale-xs font-bold text-center text-forest bg-forest-light/30 border border-forest/20 rounded-xl p-2.5 animate-fade-in">
-          {flash}
-        </p>
-      )}
     </div>
   );
 }

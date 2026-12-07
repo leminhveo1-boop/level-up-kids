@@ -10,6 +10,7 @@ import { budgetCoinsFor } from "@/lib/game/economy";
 import JourneySection from "@/features/parent/components/JourneySection";
 import TimetableSection from "@/features/parent/components/TimetableSection";
 import AllowanceCard from "@/features/parent/components/AllowanceCard";
+import RoutinePlannerCard from "@/features/parent/components/RoutinePlannerCard";
 import Collapsible from "@/ui/Collapsible";
 import { Trash2, Plus, Gift, PackageOpen, Pencil, Check, X, Coffee } from "lucide-react";
 
@@ -214,6 +215,9 @@ export default function ManageTab() {
           {flash}
         </p>
       )}
+
+      {/* PA3 — Xưởng Lập Kế Hoạch theo buổi/thứ + Quà Tuần Weekly 10 + Co-Planning + In A4 */}
+      <RoutinePlannerCard showFlash={showFlash} />
 
       {/* 🛤️ B-lite: Lộ Trình — the guided path sits on top of everything */}
       <JourneySection showFlash={showFlash} />

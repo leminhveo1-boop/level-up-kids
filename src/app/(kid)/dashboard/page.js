@@ -25,9 +25,12 @@ import CriticalToast from "@/features/kid/components/CriticalToast";
 import TomorrowPlanner from "@/features/kid/components/TomorrowPlanner";
 import DailyReviewCard from "@/features/kid/components/DailyReviewCard";
 import FocusSessionMode from "@/features/kid/components/FocusSessionMode";
+import Weekly10Card from "@/features/kid/components/Weekly10Card";
+import Collapsible from "@/ui/Collapsible";
 import BottomNav from "@/ui/BottomNav";
 import { budgetCoinsFor } from "@/lib/game/economy";
-import { Target, SlidersHorizontal, Coins, Globe, Mail, NotebookPen, Sparkles } from "lucide-react";
+import { TIME_BLOCKS, inferTimeBlockForDate, filterTasksForBlock, taskAppliesToDate } from "@/lib/game/routine";
+import { SlidersHorizontal, Coins, Mail, NotebookPen, Sparkles, Sun, Sunset, Moon, Clock } from "lucide-react";
 
 export default function DashboardPage() {
   const router = useRouter();
@@ -85,6 +88,8 @@ export default function DashboardPage() {
 
   const [taskFilter, setTaskFilter] = useState("all"); // Filter daily tasks
   const [showFilter, setShowFilter] = useState(false); // category filter hidden until asked
+  const [viewScope, setViewScope] = useState("now"); // "now" (buổi hiện tại) | "all" (cả ngày)
+  const [browseBlock, setBrowseBlock] = useState(() => inferTimeBlockForDate(new Date()));
   const [showFocusSession, setShowFocusSession] = useState(false); // D3.1 chế độ sổ / không màn hình
   const [selectedMessage, setSelectedMessage] = useState(null); // Pigeon Modal Message
   const [criticalToast, setCriticalToast] = useState(null); // Toast for Critical Hit Points!
@@ -202,8 +207,12 @@ export default function DashboardPage() {
     );
   }
 
-  const completedTasksCount = tasks.filter((t) => t.completed).length;
-  const totalTasksCount = tasks.length;
+  const nowDate = new Date();
+  const currentBlockKey = inferTimeBlockForDate(nowDate);
+  const currentBlockMeta = TIME_BLOCKS.find((b) => b.key === currentBlockKey) || TIME_BLOCKS[0];
+  const dueTodayTasks = tasks.filter((t) => taskAppliesToDate(t, nowDate));
+  const completedTasksCount = dueTodayTasks.filter((t) => t.completed).length;
+  const totalTasksCount = dueTodayTasks.length;
   const completionPercentage = totalTasksCount > 0 ? Math.round((completedTasksCount / totalTasksCount) * 100) : 0;
   const showCoins = budgetCoinsFor(parentConfig) > 0 || heroCoins > 0;
   const hasStarterEggReady =
@@ -211,7 +220,11 @@ export default function DashboardPage() {
     ((inventory?.eggs?.base || 0) + (inventory?.eggs?.wolf || 0) + (inventory?.eggs?.dragon || 0) > 0) &&
     ((inventory?.potions?.fire || 0) + (inventory?.potions?.ice || 0) + (inventory?.potions?.magic || 0) > 0);
 
-  const filteredTasks = tasks.filter((task) => taskFilter === "all" || task.category === taskFilter);
+  const scopedTasks =
+    viewScope === "now"
+      ? filterTasksForBlock(tasks, currentBlockKey, nowDate, { includeAnytime: true })
+      : filterTasksForBlock(tasks, browseBlock, nowDate, { includeAnytime: browseBlock === "anytime" });
+  const filteredTasks = scopedTasks.filter((task) => taskFilter === "all" || task.category === taskFilter);
 
   const unreadLetters = encouragements.filter((e) => !e.read);
 
@@ -284,6 +297,9 @@ export default function DashboardPage() {
           activeMountObj={activeMountObj}
         />
 
+        {/* PA3 — Khối 2: Quà tuần Weekly 10 + 1 Thẻ Tích Ô + Tiến trình trưởng thành */}
+        <Weekly10Card />
+
         {/* P0 — Quà chào mừng ngày 1: con có sẵn trứng & thuốc → mời ấp bạn đồng hành ngay */}
         {hasStarterEggReady && (
           <button
@@ -321,33 +337,91 @@ export default function DashboardPage() {
              app to do. Promoted above the ambient "world" cards so the primary
              action never sits below the fold (visual hierarchy / Von Restorff). ===== */}
         <div className="space-y-3">
-          <div className="flex flex-col space-y-2">
-            <div className="flex items-center gap-2">
-              <Target size={20} className="text-forest flex-shrink-0" />
-              <h3 className="text-scale-lg font-black text-forest-dark truncate flex-grow min-w-0">
-                {t("game.tasks.title")}
-              </h3>
-              <span className="text-scale-2xs font-black text-forest-dark bg-forest-light/40 px-2.5 py-1 rounded-full flex-shrink-0">
-                {completedTasksCount}/{totalTasksCount}
-              </span>
-              <button
-                type="button"
-                onClick={() => setShowFilter((v) => !v)}
-                aria-label="Lọc theo nhóm"
-                className={`hit-target w-9 h-9 flex items-center justify-center rounded-full border flex-shrink-0 transition-colors ${
-                  showFilter || taskFilter !== "all" ? "bg-forest text-white border-forest" : "bg-white text-gray-400 border-sand"
-                }`}
-              >
-                <SlidersHorizontal size={16} />
-              </button>
+          <div className="flex flex-col space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                {currentBlockKey === "morning" ? (
+                  <Sun size={18} className="accent-text flex-shrink-0" />
+                ) : currentBlockKey === "afternoon" ? (
+                  <Sunset size={18} className="accent-text flex-shrink-0" />
+                ) : currentBlockKey === "evening" ? (
+                  <Moon size={18} className="accent-text flex-shrink-0" />
+                ) : (
+                  <Clock size={18} className="accent-text flex-shrink-0" />
+                )}
+                <h3 className="text-[17px] font-bold text-[#33271A] truncate">
+                  {viewScope === "now" ? currentBlockMeta.label : t("game.tasks.title")}
+                </h3>
+                <span className="text-[12px] font-bold accent-text accent-soft-bg px-2 py-0.5 rounded-full flex-shrink-0">
+                  {completedTasksCount}/{totalTasksCount}
+                </span>
+              </div>
+
+              <div className="flex items-center gap-1.5 flex-shrink-0">
+                <div className="inline-flex bg-[#F6EFE4] p-0.5 rounded-xl">
+                  <button
+                    type="button"
+                    onClick={() => setViewScope("now")}
+                    className={`px-2.5 py-1 rounded-lg text-[12px] font-semibold transition-colors ${
+                      viewScope === "now" ? "accent-bg text-white" : "text-[#5C5243]"
+                    }`}
+                  >
+                    Buổi này
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setViewScope("all")}
+                    className={`px-2.5 py-1 rounded-lg text-[12px] font-semibold transition-colors ${
+                      viewScope === "all" ? "accent-bg text-white" : "text-[#5C5243]"
+                    }`}
+                  >
+                    Cả ngày
+                  </button>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => setShowFilter((v) => !v)}
+                  aria-label="Lọc theo nhóm"
+                  className={`hit-target w-9 h-9 flex items-center justify-center rounded-full border flex-shrink-0 transition-colors ${
+                    showFilter || taskFilter !== "all"
+                      ? "accent-bg text-white accent-border"
+                      : "bg-white text-[#6C5F4E] border-[#ECE2D2]"
+                  }`}
+                >
+                  <SlidersHorizontal size={15} />
+                </button>
+              </div>
             </div>
 
-            {/* D3.1 — lối vào Chế độ sổ: danh sách sạch để in / đặt giờ phiên
-                (giải nghịch lý màn hình). Nút phụ trầm, không tranh điểm nhấn. */}
+            {viewScope === "all" && (
+              <div className="flex gap-1.5 overflow-x-auto pb-0.5">
+                {TIME_BLOCKS.map((blk) => {
+                  const cnt = filterTasksForBlock(tasks, blk.key, nowDate, { includeAnytime: blk.key === "anytime" }).length;
+                  const active = browseBlock === blk.key;
+                  return (
+                    <button
+                      key={blk.key}
+                      type="button"
+                      onClick={() => setBrowseBlock(blk.key)}
+                      className={`min-h-[36px] px-3 rounded-full border text-[12px] font-semibold whitespace-nowrap transition-colors ${
+                        active
+                          ? "accent-soft-bg accent-border accent-text"
+                          : "bg-white border-[#ECE2D2] text-[#5C5243]"
+                      }`}
+                    >
+                      {blk.label} ({cnt})
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+
+            {/* D3.1 — lối vào Chế độ sổ: danh sách sạch để in / đặt giờ phiên */}
             <button
               type="button"
               onClick={() => setShowFocusSession(true)}
-              className="w-full min-h-tap flex items-center justify-center gap-2 bg-white border border-sand rounded-xl px-4 py-2.5 text-scale-2xs font-bold text-gray-500 active:scale-[0.99] transition-transform"
+              className="w-full min-h-tap flex items-center justify-center gap-2 bg-white border border-[#ECE2D2] rounded-xl px-4 py-2 text-[12px] font-semibold text-[#5C5243] active:scale-[0.99] transition-transform"
             >
               <NotebookPen size={15} /> Chế độ sổ · in việc / đặt giờ phiên
             </button>
@@ -500,21 +574,21 @@ export default function DashboardPage() {
           </div>
         </div>
 
-        {/* ===== AMBIENT ZONE — the child's "world": identity, season, pet,
-             tree, stats. Grouped + labelled below the focal tasks so they read
-             as secondary ambience, not competing focal points (Gestalt common
-             region + hierarchy). ===== */}
-        <div className="pt-1 space-y-4">
-          <div className="flex items-center gap-2">
-            <span className="text-scale-2xs font-black text-gray-400 uppercase tracking-wider flex items-center gap-1.5"><Globe size={13} />{t("game.world.title")}</span>
-            <span className="flex-grow h-px bg-sand" />
-          </div>
-          {activeCompanion && <CompanionCard companion={activeCompanion} />}
-          <SeasonBanner />
-          <WorldTreeCard treeGrowth={treeGrowth} />
-          <StatsGrid stats={stats} />
-
-          <ScoreboardPanel history={history} uiMode={uiMode} />
+        {/* ===== AMBIENT ZONE — gấp gọn vào 1 ngăn mở rộng để màn hình chính giữ gọn 3 khối (PA3) ===== */}
+        <div className="bg-[#F6EFE4] rounded-2xl p-3">
+          <Collapsible
+            summary="Thế giới của con (Thú cưng · Cây · Bảng thành tích)"
+            icon={Sparkles}
+            tone="quiet"
+          >
+            <div className="pt-2 space-y-4">
+              {activeCompanion && <CompanionCard companion={activeCompanion} />}
+              <SeasonBanner />
+              <WorldTreeCard treeGrowth={treeGrowth} />
+              <StatsGrid stats={stats} />
+              <ScoreboardPanel history={history} uiMode={uiMode} />
+            </div>
+          </Collapsible>
         </div>
       </div>
 

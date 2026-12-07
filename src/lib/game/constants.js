@@ -7,6 +7,8 @@
 // giá quà bằng VNĐ (300.000đ → 300 xu) và trẻ nhẩm được. Thay công thức động cũ.
 export const COIN_RATE_VND = 1000;
 // Phiên bản state — gate cho migration rescale (chỉ chạy 1 lần cho state v1).
+import { createDefaultWeekly10 } from "./weekly10";
+
 export const STATE_VERSION = 2;
 
 export const ENERGY_CAP = 100;
@@ -346,5 +348,7 @@ export function createInitialState(opts = {}) {
     journeysCompleted: [],
     lastJourneyCompleted: null,
     tomorrowPlan: null,
+    weekly10: createDefaultWeekly10(),
+    coPlan: null,
   };
 }
