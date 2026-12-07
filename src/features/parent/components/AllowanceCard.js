@@ -34,10 +34,14 @@ export default function AllowanceCard({ showFlash }) {
     setPreview(tasks.map((t) => ({ id: t.id, title: t.title, coinReward: byId.get(t.id) || 0 })));
   };
 
-  const applyPreview = () => {
-    applyAllowanceSplit(preview.map((p) => ({ id: p.id, coinReward: p.coinReward })));
-    setPreview(null);
-    showFlash?.("Đã chia quỹ vào nhiệm vụ! 🪙");
+  const applyPreview = async () => {
+    const r = await applyAllowanceSplit(preview.map((p) => ({ id: p.id, coinReward: p.coinReward })));
+    if (r?.success) {
+      setPreview(null);
+      showFlash?.("Đã chia quỹ vào nhiệm vụ! 🪙");
+    } else if (r?.error === "CONFLICT_STALE_TASKS_REVISION") {
+      showFlash?.("Kế hoạch vừa thay đổi trên thiết bị khác — đã tải bản mới nhất.");
+    }
   };
 
   return (

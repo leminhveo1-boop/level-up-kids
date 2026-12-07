@@ -32,7 +32,12 @@ import * as journeySystem from "@/lib/game/journeys";
 import { applyOnboardingSetup as applyOnboardingSetupPure } from "@/lib/game/onboarding";
 import { generateTimetableTasks } from "@/lib/game/timetable";
 import * as weekly10System from "@/lib/game/weekly10";
-import { dispatchWeekly10Action, mergeCommittedWeekly10State } from "@/lib/game/weekly10Persistence";
+import {
+  dispatchWeekly10Action,
+  dispatchParentTasksSync,
+  mergeCommittedWeekly10State,
+  mergeRealtimeRemoteState,
+} from "@/lib/game/weekly10Persistence";
 import { buildPresetTasks, buildTimetableRoutineTasks, normalizeSchedule } from "@/lib/game/routine";
 import { deliverGiftToSibling } from "@/lib/siblingGift";
 import { playSound } from "@/lib/sound";
@@ -53,6 +58,7 @@ export function GameProvider({ children }) {
   const [isLoaded, setIsLoaded] = useState(false);
   const syncTimerRef = useRef(null);
   const loadedChildRef = useRef(null);
+  const cloudRowExistsRef = useRef(false); // P0-01: separate initial INSERT from runtime UPDATE
   const activeChildIdRef = useRef(activeChildId); // P0-01: guard against cross-child RPC overwrite
   const sessionGenRef = useRef(0); // P0-01: incremented on every child profile switch
   const lastSavedAtRef = useRef(0); // realtime echo guard
@@ -106,6 +112,7 @@ export function GameProvider({ children }) {
       }
 
       let cloudData = null;
+      cloudRowExistsRef.current = false;
       if (cloudEnabled && supabase && user) {
         const { data } = await supabase
           .from("game_states")
@@ -113,6 +120,7 @@ export function GameProvider({ children }) {
           .eq("child_id", activeChildId)
           .maybeSingle();
         if (data?.state) {
+          cloudRowExistsRef.current = true;
           cloudData = { ...data.state, savedAt: new Date(data.updated_at).getTime() };
         }
       }
@@ -212,72 +220,78 @@ export function GameProvider({ children }) {
       clearTimeout(syncTimerRef.current);
       syncTimerRef.current = setTimeout(() => {
         if (activeChildIdRef.current !== reqChildId || sessionGenRef.current !== reqGen) return;
-        supabase
-          .from("game_states")
-          .upsert({ child_id: reqChildId, state: toSave, updated_at: new Date().toISOString() })
-          .then(async ({ error }) => {
-            if (error) return;
-            if (activeChildIdRef.current !== reqChildId || sessionGenRef.current !== reqGen) return;
-            // P0-02 + P1-02 + P1-03: sau khi tasks đã đồng bộ lên DB, để server tự xác minh ngày VN & ghi nhận independentDays
-            const cur = stateRef.current;
-            if (!cur) return;
-            const today = weekly10System.vnDateKey(new Date());
-            if (cur.weekly10?.lastIndependentDate === today) return;
-            const checked = weekly10System.recordIndependentDay(cur, cur.tasks);
-            if (checked === cur) return; // chưa hoàn thành đủ việc hôm nay -> không gọi RPC thừa
-            const res = await dispatchWeekly10Action({
-              supabase,
-              isCloudChild: true,
-              childId: reqChildId,
-              action: "record_independent_day",
-              prevState: cur,
-              eventId: `ind_${today}`,
-            });
-            if (activeChildIdRef.current !== reqChildId || sessionGenRef.current !== reqGen) return;
-            if ((res.result?.success && !res.result?.noop) || res.syncedFromServer) {
-              setState((latest) =>
-                mergeCommittedWeekly10State(latest, res.state.weekly10, {
-                  expectedChildId: reqChildId,
-                  currentChildId: activeChildIdRef.current,
-                  expectedGen: reqGen,
-                  currentGen: sessionGenRef.current,
-                })
-              );
-            }
+        const nowIso = new Date().toISOString();
+        // P0-01: Tách đường UPDATE runtime khỏi INSERT khởi tạo (và SQL trigger cũng đã hỗ trợ an toàn cả .upsert())
+        const writePromise = cloudRowExistsRef.current
+          ? supabase.from("game_states").update({ state: toSave, updated_at: nowIso }).eq("child_id", reqChildId)
+          : supabase.from("game_states").upsert({ child_id: reqChildId, state: toSave, updated_at: nowIso });
+        writePromise.then(async ({ error }) => {
+          if (error) return;
+          cloudRowExistsRef.current = true;
+          if (activeChildIdRef.current !== reqChildId || sessionGenRef.current !== reqGen) return;
+          // P0-02 + P1-02 + P1-03: sau khi tasks đã đồng bộ lên DB, để server tự xác minh ngày VN & ghi nhận independentDays
+          const cur = stateRef.current;
+          if (!cur) return;
+          const today = weekly10System.vnDateKey(new Date());
+          if (cur.weekly10?.lastIndependentDate === today) return;
+          const checked = weekly10System.recordIndependentDay(cur, cur.tasks);
+          if (checked === cur) return; // chưa hoàn thành đủ việc hôm nay -> không gọi RPC thừa
+          const res = await dispatchWeekly10Action({
+            supabase,
+            isCloudChild: true,
+            childId: reqChildId,
+            action: "record_independent_day",
+            prevState: cur,
+            eventId: `ind_${today}`,
           });
+          if (activeChildIdRef.current !== reqChildId || sessionGenRef.current !== reqGen) return;
+          if ((res.result?.success && !res.result?.noop) || res.syncedFromServer) {
+            setState((latest) =>
+              mergeCommittedWeekly10State(latest, res.state.weekly10, {
+                expectedChildId: reqChildId,
+                currentChildId: activeChildIdRef.current,
+                expectedGen: reqGen,
+                currentGen: sessionGenRef.current,
+              })
+            );
+          }
+        });
       }, CLOUD_SYNC_DEBOUNCE_MS);
     }
     return () => clearTimeout(syncTimerRef.current);
   }, [state, isLoaded, activeChildId, cloudEnabled, supabase, user]);
 
   // ---------------- V1.2: Realtime remote updates (remote approve 📲) ----------------
-  // Another device on the same family account (e.g. parent's phone) writes to
-  // game_states → this device adopts the newer state live, no reload needed.
+  // P0-02 (C4): Kiểm tra activeChildIdRef + sessionGenRef ngay trong callback & functional updater;
+  // từ chối TOÀN BỘ stale payload nếu remote weekly10.revision hoặc tasksRevision cũ hơn.
   useEffect(() => {
     if (!isLoaded || !cloudEnabled || !supabase || !user) return;
     if (!activeChildId || String(activeChildId).startsWith("local_") || activeChildId === DEMO_CHILD_ID) return;
 
+    const subChildId = activeChildId;
+    const subGen = sessionGenRef.current;
+
     const channel = supabase
-      .channel(`gs_${activeChildId}`)
+      .channel(`gs_${subChildId}`)
       .on(
         "postgres_changes",
-        { event: "UPDATE", schema: "public", table: "game_states", filter: `child_id=eq.${activeChildId}` },
+        { event: "UPDATE", schema: "public", table: "game_states", filter: `child_id=eq.${subChildId}` },
         (payload) => {
+          if (activeChildIdRef.current !== subChildId || sessionGenRef.current !== subGen) return;
           const remote = payload.new?.state;
           if (!remote) return;
-          // ignore our own echo & anything not strictly newer than our last write
-          if ((remote.savedAt || 0) <= lastSavedAtRef.current) return;
-          lastSavedAtRef.current = remote.savedAt || Date.now();
           setState((prev) => {
-            if (!prev) return prev;
-            const migrated = migrateState(remote);
-            // P0-01: never accept an older weekly10 revision from stale realtime events
-            const prevRev = prev.weekly10?.revision ?? -1;
-            const remoteRev = migrated.weekly10?.revision ?? 0;
-            if (remoteRev < prevRev) {
-              return { ...migrated, weekly10: prev.weekly10 };
-            }
-            return migrated;
+            const merged = mergeRealtimeRemoteState(prev, remote, {
+              expectedChildId: subChildId,
+              currentChildId: activeChildIdRef.current,
+              expectedGen: subGen,
+              currentGen: sessionGenRef.current,
+              lastSavedAt: lastSavedAtRef.current,
+              migrateFn: migrateState,
+            });
+            if (!merged.applied) return prev;
+            lastSavedAtRef.current = merged.savedAt;
+            return merged.state;
           });
         }
       )
@@ -806,27 +820,57 @@ export function GameProvider({ children }) {
   const makeUniqueId = (prefix) =>
     `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
 
-  // P1-03: Đồng bộ cấu hình danh sách bổn phận do Bố Mẹ thiết lập lên server qua PIN-gated RPC
-  const syncParentTasksToServer = useCallback(
-    (nextTasks, extra = {}) => {
-      if (!isCloudChild || !supabase || !activeChildId || !parentSessionPinRef.current) return;
+  // P1-01 (C4): Versioned & Idempotent Parent Task Configuration Sync (await server ACK + CAS + conflict recovery)
+  const commitParentTasksMutation = useCallback(
+    async (computeFn, { pinOverride = null, initialState = null, onSuccess = null } = {}) => {
+      const prev = stateRef.current;
+      if (!prev) return { success: false, error: "NO_STATE" };
+      const computed = computeFn(prev);
+      if (!computed || computed.abort) {
+        return computed?.result || { success: false };
+      }
+
       const reqChildId = activeChildId;
       const reqGen = sessionGenRef.current;
-      dispatchWeekly10Action({
+      const pinToUse = pinOverride || parentSessionPinRef.current;
+      const synced = await dispatchParentTasksSync({
         supabase,
-        isCloudChild: true,
+        isCloudChild,
         childId: reqChildId,
-        action: "sync_parent_tasks",
-        payload: { tasks: nextTasks, ...extra },
-        parentPin: parentSessionPinRef.current,
-        prevState: stateRef.current,
+        parentPin: pinToUse,
+        prevState: prev,
+        nextTasks: computed.nextTasks,
+        extraState: computed.extraState || {},
+        initialState,
         eventId: makeUniqueId("ptasks"),
-      }).then((res) => {
-        if (activeChildIdRef.current !== reqChildId || sessionGenRef.current !== reqGen) return;
-        if (res.result?.error === "UNAUTHORIZED_PARENT_PIN") {
-          parentSessionPinRef.current = "";
-        }
       });
+
+      if (activeChildIdRef.current !== reqChildId || sessionGenRef.current !== reqGen) {
+        return { success: false, error: "STALE_CHILD_SESSION" };
+      }
+
+      if (synced.result?.success && synced.committedPatch) {
+        if (isCloudChild) cloudRowExistsRef.current = true;
+        setState((latest) => {
+          if (!latest) return latest;
+          if (activeChildIdRef.current !== reqChildId || sessionGenRef.current !== reqGen) return latest;
+          return { ...latest, ...synced.committedPatch };
+        });
+        if (onSuccess) onSuccess(computed.result);
+        return { ...(computed.result || {}), ...synced.result, success: true };
+      }
+
+      if (synced.syncedFromServer && synced.conflictPatch) {
+        setState((latest) => {
+          if (!latest) return latest;
+          if (activeChildIdRef.current !== reqChildId || sessionGenRef.current !== reqGen) return latest;
+          return { ...latest, ...synced.conflictPatch };
+        });
+      }
+      if (synced.result?.error === "UNAUTHORIZED_PARENT_PIN") {
+        parentSessionPinRef.current = "";
+      }
+      return synced.result || { success: false, error: "SYNC_FAILED" };
     },
     [isCloudChild, supabase, activeChildId]
   );
@@ -843,10 +887,8 @@ export function GameProvider({ children }) {
       durationMin = 0,
       coinReward = 0,
       routineOpts = {}
-    ) => {
-      let updatedTasks = null;
-      setState((prev) => {
-        if (!prev) return prev;
+    ) =>
+      commitParentTasksMutation((prev) => {
         const newTask = {
           id: makeUniqueId("custom"),
           title,
@@ -869,81 +911,63 @@ export function GameProvider({ children }) {
           schedule: normalizeSchedule(routineOpts?.schedule),
           enabled: routineOpts?.enabled !== false,
         };
-        updatedTasks = [...prev.tasks, newTask];
-        return { ...prev, tasks: updatedTasks };
-      });
-      if (updatedTasks) syncParentTasksToServer(updatedTasks);
-      return { success: true };
-    },
-    [syncParentTasksToServer]
+        return { nextTasks: [...(prev.tasks || []), newTask], result: { success: true, task: newTask } };
+      }),
+    [commitParentTasksMutation]
   );
 
   const deleteTask = useCallback(
-    (id) => {
-      let updatedTasks = null;
-      setState((prev) => {
-        if (!prev) return prev;
-        updatedTasks = prev.tasks.filter((t) => t.id !== id);
-        return { ...prev, tasks: updatedTasks };
-      });
-      if (updatedTasks) syncParentTasksToServer(updatedTasks);
-      return { success: true };
-    },
-    [syncParentTasksToServer]
+    (id) =>
+      commitParentTasksMutation((prev) => ({
+        nextTasks: (prev.tasks || []).filter((t) => t.id !== id),
+        result: { success: true },
+      })),
+    [commitParentTasksMutation]
   );
 
   /** #2 UX: phụ huynh sửa gợi ý — đổi nội dung/điểm/loại 1 nhiệm vụ đã có (immutable). */
   const updateTask = useCallback(
-    (id, patch) => {
-      let updatedTasks = null;
-      setState((prev) => {
-        if (!prev) return prev;
-        updatedTasks = prev.tasks.map((t) => (t.id === id ? applyTaskEdit(t, patch, CUSTOM_TASK_STAT_KEY_MAP) : t));
-        return { ...prev, tasks: updatedTasks };
-      });
-      if (updatedTasks) syncParentTasksToServer(updatedTasks);
-      return { success: true };
-    },
-    [syncParentTasksToServer]
+    (id, patch) =>
+      commitParentTasksMutation((prev) => ({
+        nextTasks: (prev.tasks || []).map((t) => (t.id === id ? applyTaskEdit(t, patch, CUSTOM_TASK_STAT_KEY_MAP) : t)),
+        result: { success: true },
+      })),
+    [commitParentTasksMutation]
   );
 
   /** Pha E §4.5: áp gợi ý auto-chia quỹ — gán coinReward cho từng task (immutable). */
   const applyAllowanceSplit = useCallback(
     (splits) => {
       const byId = new Map((splits || []).map((s) => [s.id, Math.max(0, parseInt(s.coinReward) || 0)]));
-      let updatedTasks = null;
-      setState((prev) => {
-        if (!prev) return prev;
-        updatedTasks = prev.tasks.map((t) => (byId.has(t.id) ? { ...t, coinReward: byId.get(t.id) } : t));
-        return { ...prev, tasks: updatedTasks };
-      });
-      if (updatedTasks) syncParentTasksToServer(updatedTasks);
-      return { success: true };
+      return commitParentTasksMutation((prev) => ({
+        nextTasks: (prev.tasks || []).map((t) => (byId.has(t.id) ? { ...t, coinReward: byId.get(t.id) } : t)),
+        result: { success: true },
+      }));
     },
-    [syncParentTasksToServer]
+    [commitParentTasksMutation]
   );
 
   /** D4: create a smaller version of a task the child keeps missing (Fogg tiny-habit). */
-  const splitTask = useCallback((id) => {
-    setState((prev) => {
-      if (!prev) return prev;
-      const target = prev.tasks.find((t) => t.id === id);
-      if (!target) return prev;
-      const spec = buildTinyTask(target);
-      const tinyTask = {
-        id: makeUniqueId("tiny"),
-        ...spec,
-        completed: false,
-        statKey: CUSTOM_TASK_STAT_KEY_MAP[spec.category] || "discipline",
-        statVal: 1,
-        custom: true,
-      };
-      // reset the original's miss counter so the suggestion clears
-      const tasks = prev.tasks.map((t) => (t.id === id ? { ...t, missStreak: 0 } : t));
-      return { ...prev, tasks: [...tasks, tinyTask] };
-    });
-    return { success: true };
-  }, []);
+  const splitTask = useCallback(
+    (id) =>
+      commitParentTasksMutation((prev) => {
+        const target = (prev.tasks || []).find((t) => t.id === id);
+        if (!target) return { abort: true, result: { success: false } };
+        const spec = buildTinyTask(target);
+        const tinyTask = {
+          id: makeUniqueId("tiny"),
+          ...spec,
+          completed: false,
+          completedDate: "",
+          statKey: CUSTOM_TASK_STAT_KEY_MAP[spec.category] || "discipline",
+          statVal: 1,
+          custom: true,
+        };
+        const tasks = (prev.tasks || []).map((t) => (t.id === id ? { ...t, missStreak: 0 } : t));
+        return { nextTasks: [...tasks, tinyTask], result: { success: true } };
+      }),
+    [commitParentTasksMutation]
+  );
 
   /** D4: dismiss the at-risk nudge for a task without splitting it. */
   const dismissAtRisk = useCallback((id) => {
@@ -1155,36 +1179,32 @@ export function GameProvider({ children }) {
   const applyRoutinePreset = useCallback(
     (presetId) => {
       const built = buildPresetTasks(presetId, makeUniqueId("rp"));
-      if (built.length === 0) return { success: false };
-      let updatedTasks = null;
-      setState((prev) => {
-        if (!prev) return prev;
-        // Giữ lại task đang chạy thuộc Lộ trình (journeyId) nếu có; thay các việc thói quen hằng ngày bằng mẫu mới
+      if (built.length === 0) return Promise.resolve({ success: false });
+      return commitParentTasksMutation((prev) => {
         const journeyTasks = (prev.tasks || []).filter((t) => Boolean(t.journeyId));
-        updatedTasks = [...built, ...journeyTasks];
-        return { ...prev, tasks: updatedTasks };
+        return {
+          nextTasks: [...built, ...journeyTasks],
+          result: { success: true, count: built.length },
+        };
       });
-      if (updatedTasks) syncParentTasksToServer(updatedTasks);
-      return { success: true, count: built.length };
     },
-    [syncParentTasksToServer]
+    [commitParentTasksMutation]
   );
 
   const importTimetableRoutine = useCallback(
     (text, mode = "split") => {
       const built = buildTimetableRoutineTasks(text, mode);
-      if (!built.success) return built;
-      let updatedTasks = null;
-      setState((prev) => {
-        if (!prev) return prev;
+      if (!built.success) return Promise.resolve(built);
+      return commitParentTasksMutation((prev) => {
         const kept = (prev.tasks || []).filter((t) => t.source !== "timetable_routine" && t.source !== "timetable");
-        updatedTasks = [...kept, ...built.tasks];
-        return { ...prev, timetable: built.timetable, tasks: updatedTasks };
+        return {
+          nextTasks: [...kept, ...built.tasks],
+          extraState: { timetable: built.timetable },
+          result: { success: true, count: built.tasks.length },
+        };
       });
-      if (updatedTasks) syncParentTasksToServer(updatedTasks, { timetable: built.timetable });
-      return { success: true, count: built.tasks.length };
     },
-    [syncParentTasksToServer]
+    [commitParentTasksMutation]
   );
 
   const saveCoPlan = useCallback((patch) => {
@@ -1232,70 +1252,97 @@ export function GameProvider({ children }) {
   // ---------------- 📅 Thời khóa biểu (thời khóa biểu → tự sinh nhiệm vụ học) ----------------
   /** Đặt/sửa TKB + làm mới NGAY nhiệm vụ học của hôm nay (không đợi sang ngày). */
   const setTimetable = useCallback(
-    (timetable) => {
-      let updatedTasks = null;
-      setState((prev) => {
-        if (!prev) return prev;
+    (timetable) =>
+      commitParentTasksMutation((prev) => {
         const others = (prev.tasks || []).filter((t) => t.source !== "timetable");
-        updatedTasks = [...others, ...generateTimetableTasks(timetable, new Date())];
         return {
-          ...prev,
-          timetable,
-          tasks: updatedTasks,
+          nextTasks: [...others, ...generateTimetableTasks(timetable, new Date())],
+          extraState: { timetable },
+          result: { success: true },
         };
-      });
-      if (updatedTasks) syncParentTasksToServer(updatedTasks, { timetable });
-      return { success: true };
-    },
-    [syncParentTasksToServer]
+      }),
+    [commitParentTasksMutation]
   );
 
   // ---------------- B-lite: Lộ Trình (hành trình thói quen 3 tuần) ----------------
-  const startJourney = useCallback((journeyId) => {
-    let outcome = { success: false };
-    setState((prev) => {
-      if (!prev) return prev;
-      const { state: next, result } = journeySystem.startJourney(prev, journeyId);
-      outcome = result;
-      if (result.success) {
-        playSound("reward");
-        fireConfetti({ particleCount: 70, spread: 60, colors: ["#2E7D32", "#4CAF50", "#D97706"] });
-      }
-      return result.success ? next : prev;
-    });
-    return outcome;
-  }, []);
+  const startJourney = useCallback(
+    (journeyId) =>
+      commitParentTasksMutation(
+        (prev) => {
+          const { state: next, result } = journeySystem.startJourney(prev, journeyId);
+          if (!result.success) return { abort: true, result };
+          return {
+            nextTasks: next.tasks,
+            extraState: { journey: next.journey },
+            result,
+          };
+        },
+        {
+          onSuccess: () => {
+            playSound("reward");
+            fireConfetti({ particleCount: 70, spread: 60, colors: ["#2E7D32", "#4CAF50", "#D97706"] });
+          },
+        }
+      ),
+    [commitParentTasksMutation]
+  );
 
-  const cancelJourney = useCallback(() => {
-    let outcome = { success: false };
-    setState((prev) => {
-      if (!prev) return prev;
-      const { state: next, result } = journeySystem.cancelJourney(prev);
-      outcome = result;
-      return result.success ? next : prev;
-    });
-    return outcome;
-  }, []);
+  const cancelJourney = useCallback(
+    () =>
+      commitParentTasksMutation((prev) => {
+        const { state: next, result } = journeySystem.cancelJourney(prev);
+        if (!result.success) return { abort: true, result };
+        return {
+          nextTasks: next.tasks,
+          extraState: { journey: next.journey },
+          result,
+        };
+      }),
+    [commitParentTasksMutation]
+  );
 
   const clearJourneyCelebration = useCallback(() => {
     setState((prev) => (prev ? { ...prev, lastJourneyCompleted: null } : prev));
   }, []);
 
   // ---------------- P0: Hoàn tất Setup Wizard nguyên tử (bỏ 11 task rác) ----------------
-  const applyOnboardingSetup = useCallback((opts) => {
-    let outcome = { success: false };
-    setState((prev) => {
-      if (!prev) return prev;
-      const { state: next, result } = applyOnboardingSetupPure(prev, opts);
-      outcome = result;
-      if (result.success) {
-        playSound("reward");
-        fireConfetti({ particleCount: 70, spread: 60, colors: ["#2E7D32", "#4CAF50", "#D97706"] });
+  const applyOnboardingSetup = useCallback(
+    (opts = {}) => {
+      const { parentPin: setupPin, ...setupOpts } = opts || {};
+      if (setupPin && typeof setupPin === "string") {
+        parentSessionPinRef.current = setupPin;
       }
-      return result.success ? next : prev;
-    });
-    return outcome;
-  }, []);
+      return commitParentTasksMutation(
+        (prev) => {
+          const { state: next, result } = applyOnboardingSetupPure(prev, setupOpts);
+          if (!result.success) return { abort: true, result };
+          return {
+            nextTasks: next.tasks,
+            extraState: {
+              journey: next.journey,
+              rewards: next.rewards,
+              parentConfig: next.parentConfig,
+              allowance: next.allowance,
+              onboardingCompleted: next.onboardingCompleted,
+              birthYear: next.birthYear,
+              pets: next.pets,
+              activePet: next.activePet,
+            },
+            result,
+          };
+        },
+        {
+          pinOverride: setupPin || null,
+          initialState: stateRef.current,
+          onSuccess: () => {
+            playSound("reward");
+            fireConfetti({ particleCount: 70, spread: 60, colors: ["#2E7D32", "#4CAF50", "#D97706"] });
+          },
+        }
+      );
+    },
+    [commitParentTasksMutation]
+  );
 
   const addCustomReward = useCallback(
     (title, costVal, typeVal, minutes = 0, rarityVal = "rare", currencyVal = "points") => {

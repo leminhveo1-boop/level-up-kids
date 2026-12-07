@@ -1,21 +1,20 @@
 -- ============================================================
 -- Level Up Kids — Weekly 10 PA3 Server-Authoritative Atomic Engine
--- Closes Gate 4 Candidate 2 & Candidate 3 Blockers:
---   P0-01: Lockdown INSERT/UPDATE/DELETE on game_states.weekly10 + revoke table-level
---          UPDATE on profiles (allow only display_name, locale); all parent mutations
---          require server-side verify_parent_pin().
---   P0-02: Revoke direct DELETE on public.children (blocks ON DELETE CASCADE bypass
---          of game_states) and provide PIN-gated RPC `delete_child_with_pin(...)`.
---          Server exclusively owns weekly10 revision & VN time via `weekly10_dispatch(...)`.
---   P1-01: Preserve unsettled previous week (`unsettledPreviousWeek`) across rollover
---          (missed-Sunday & midnight crossing) without ever minting rewards for skipped
---          interim weeks; enforce Sunday/past-week settle cutoff (Asia/Ho_Chi_Minh).
---   P1-02: Server-side R05 10-second dedup per rule regardless of eventId; R08 cycle-based
---          mid-week lock for ALL reward & stampCard config changes (not revision-based),
---          with support to edit or cancel `pendingConfig`; full settledWeekKeys history.
---   P1-03: Verify task `completedDate = vn_date_key(now())` in `record_independent_day`;
---          protect parent-defined task config (`tasks`) in BEFORE INSERT/UPDATE trigger
---          with server-stamped `completedDate`, and PIN-gated `sync_parent_tasks` action.
+-- Closes ALL Gate 4 Candidate 2, 3 & 4 Blockers:
+--   P0-01 (C4): Fix `.upsert()` (`INSERT ... ON CONFLICT DO UPDATE`): BEFORE INSERT
+--               only resets tasks/weekly10 when row does NOT yet exist, so EXCLUDED.state
+--               passes untouched to BEFORE UPDATE where `w10_sanitize_kid_tasks` preserves
+--               parent task config AND stamps server VN `completedDate` on `completed=true`.
+--   P0-02 (C3): Revoke direct DELETE on `public.children` (blocks ON DELETE CASCADE bypass)
+--               + PIN-gated `delete_child_with_pin(...)`; lock `profiles` PIN columns.
+--   P1-01 (C4): Versioned `tasksRevision` CAS + `processedTaskEventIds` idempotency on
+--               PIN-gated `sync_parent_tasks` (supports onboarding/journey/preset/timetable
+--               with `CONFLICT_STALE_TASKS_REVISION` recovery).
+--   P1-02 (C4): Preserve ALL participated unsettled weeks in `unsettledWeeks[]` (multi-week
+--               missed-Sunday safe, zero minted rewards for skipped weeks) and defer/lock
+--               stampCard changes while any `stamp_card` week remains unsettled.
+--   P1-03 (C4): Per-rule 10-second R05 dedup via `lastViolationAtByRule` separated from
+--               `lastEvent` (Undo), blocking A -> B -> A within 10s regardless of eventId.
 -- ============================================================
 
 -- ---------- VN Timezone Helpers (Asia/Ho_Chi_Minh) ----------
@@ -71,6 +70,7 @@ as $$
       'readyToClaim', false
     ),
     'pendingConfig', null,
+    'unsettledWeeks', '[]'::jsonb,
     'unsettledPreviousWeek', null,
     'rules', jsonb_build_array(
       jsonb_build_object('id', 'w10_r1', 'title', 'Tắt màn hình đúng giờ quy định', 'familiarized', true, 'enabled', true),
@@ -81,6 +81,7 @@ as $$
     'lastRecoveredDate', '',
     'pendingRepair', null,
     'lastEvent', null,
+    'lastViolationAtByRule', '{}'::jsonb,
     'settled', false,
     'settledWeekKeys', '[]'::jsonb,
     'processedEventIds', '[]'::jsonb,
@@ -160,6 +161,56 @@ as $$
       '[]'::jsonb
     )
   end;
+$$;
+
+-- Helper: normalize unsettledWeeks array (migrates legacy singular unsettledPreviousWeek cleanly)
+create or replace function public.w10_get_unsettled_weeks(p_cur jsonb, p_settled_keys jsonb)
+returns jsonb
+language plpgsql
+immutable
+as $$
+declare
+  v_arr jsonb := '[]'::jsonb;
+  v_elem jsonb;
+  v_wk text;
+  v_seen text[] := array[]::text[];
+  v_legacy jsonb;
+begin
+  if p_cur ? 'unsettledWeeks' and jsonb_typeof(p_cur -> 'unsettledWeeks') = 'array' then
+    for v_elem in select value from jsonb_array_elements(p_cur -> 'unsettledWeeks') loop
+      if jsonb_typeof(v_elem) = 'object' then
+        v_wk := coalesce(v_elem ->> 'weekKey', '');
+        if v_wk <> '' and not (v_wk = any(v_seen)) and not (coalesce(p_settled_keys, '[]'::jsonb) @> to_jsonb(v_wk)) then
+          v_seen := array_append(v_seen, v_wk);
+          v_arr := v_arr || jsonb_build_array(v_elem);
+        end if;
+      end if;
+    end loop;
+  end if;
+
+  v_legacy := case when p_cur -> 'unsettledPreviousWeek' is null or p_cur -> 'unsettledPreviousWeek' = 'null'::jsonb then null else p_cur -> 'unsettledPreviousWeek' end;
+  if v_legacy is not null and jsonb_typeof(v_legacy) = 'object' then
+    v_wk := coalesce(v_legacy ->> 'weekKey', '');
+    if v_wk <> '' and not (v_wk = any(v_seen)) and not (coalesce(p_settled_keys, '[]'::jsonb) @> to_jsonb(v_wk)) then
+      v_arr := v_arr || jsonb_build_array(v_legacy);
+    end if;
+  end if;
+
+  return v_arr;
+end;
+$$;
+
+-- Helper: returns true if any unsettled week committed to stamp_card mode
+create or replace function public.w10_has_unsettled_stamp_week(p_unsettled jsonb)
+returns boolean
+language sql
+immutable
+as $$
+  select exists (
+    select 1
+    from jsonb_array_elements(coalesce(p_unsettled, '[]'::jsonb)) elem
+    where coalesce(elem ->> 'rewardMode', 'stamp_card') = 'stamp_card'
+  );
 $$;
 
 -- P1-03 Helper: force initial INSERT tasks to be uncompleted with empty completedDate
@@ -268,9 +319,6 @@ $$;
 
 -- ============================================================
 -- P0-01: Lockdown direct privileges on profiles PIN columns & game_states DELETE
--- Postgres column-level REVOKE is a no-op while table-level UPDATE exists
--- (same lesson as 20260716000001_fix_parent_pin_hash_grant.sql for SELECT).
--- Drop blanket UPDATE on public.profiles and grant ONLY safe user-editable columns.
 -- ============================================================
 revoke update on public.profiles from anon, authenticated;
 grant update (display_name, locale) on public.profiles to authenticated;
@@ -343,8 +391,15 @@ revoke all on function public.delete_child_with_pin(uuid, text) from public, ano
 grant execute on function public.delete_child_with_pin(uuid, text) to authenticated;
 
 -- ============================================================
--- P0-01 + P0-02 + P1-03: Trigger locking weekly10 & parent-configured tasks
--- on ALL direct INSERT/UPDATE.
+-- P0-01 (C4) + P1-03: Trigger locking weekly10, tasksRevision & parent-configured tasks
+-- CRITICAL FIX for PostgreSQL `.upsert()` (`INSERT ... ON CONFLICT DO UPDATE`):
+-- PostgreSQL fires BEFORE INSERT BEFORE checking unique conflict, and passes the
+-- modified tuple as EXCLUDED into ON CONFLICT DO UPDATE. Therefore BEFORE INSERT
+-- MUST check whether the child_id row already exists:
+--   - Brand-new row (NOT EXISTS): sanitize weekly10 & force initial tasks uncompleted.
+--   - Existing row (EXISTS -> upsert conflict path): leave NEW untouched so EXCLUDED
+--     reaches BEFORE UPDATE cleanly, where w10_sanitize_kid_tasks enforces config lock
+--     and stamps completedDate = VN today on completed=true transitions!
 -- ============================================================
 create or replace function public.protect_weekly10_parent_fields()
 returns trigger
@@ -364,8 +419,15 @@ begin
   end if;
 
   if tg_op = 'INSERT' then
-    -- Never accept client-forged weekly10 or pre-completed tasks on INSERT
+    -- Upsert conflict path: let EXCLUDED flow intact into BEFORE UPDATE trigger
+    if exists (select 1 from public.game_states gs where gs.child_id = new.child_id) then
+      return new;
+    end if;
+
+    -- Brand-new row INSERT: never accept client-forged weekly10, tasksRevision, or pre-completed tasks
     new.state := jsonb_set(coalesce(new.state, '{}'::jsonb), '{weekly10}', public.default_weekly10_jsonb(now()), true);
+    new.state := jsonb_set(new.state, '{tasksRevision}', '0'::jsonb, true);
+    new.state := jsonb_set(new.state, '{processedTaskEventIds}', '[]'::jsonb, true);
     if new.state ? 'tasks' then
       new.state := jsonb_set(new.state, '{tasks}', public.w10_reset_inserted_tasks(new.state -> 'tasks'), true);
     end if;
@@ -380,7 +442,11 @@ begin
       new.state := jsonb_set(coalesce(new.state, '{}'::jsonb), '{weekly10}', public.default_weekly10_jsonb(now()), true);
     end if;
 
-    -- 2. P1-03: Parent-configured tasks structure is immutable via direct client UPDATE;
+    -- 2. Protect server-owned tasksRevision & processedTaskEventIds
+    new.state := jsonb_set(new.state, '{tasksRevision}', coalesce(old.state -> 'tasksRevision', '0'::jsonb), true);
+    new.state := jsonb_set(new.state, '{processedTaskEventIds}', coalesce(old.state -> 'processedTaskEventIds', '[]'::jsonb), true);
+
+    -- 3. P1-03: Parent-configured tasks structure is immutable via direct client UPDATE;
     --    only runtime completion/rescue flags may update, with server-stamped completedDate.
     if old.state ? 'tasks' and jsonb_typeof(old.state -> 'tasks') = 'array' then
       new.state := jsonb_set(
@@ -406,7 +472,7 @@ create trigger protect_weekly10_parent_fields_trg
   for each row execute function public.protect_weekly10_parent_fields();
 
 -- ============================================================
--- P0-01 + P0-02 + P1-01 + P1-02 + P1-03: Server-Authoritative Action RPC
+-- Server-Authoritative Action RPC (`weekly10_dispatch`)
 -- ============================================================
 create or replace function public.weekly10_dispatch(
   p_child_id uuid,
@@ -429,9 +495,12 @@ declare
   v_isodow int := public.vn_isodow(v_now);
   v_weekday text := public.vn_weekday_key(v_now);
   v_state jsonb;
+  v_row_existed boolean := true;
   v_cur jsonb;
   v_next jsonb;
   v_cur_rev int;
+  v_cur_tasks_rev int;
+  v_task_event_ids jsonb;
   v_cur_week text;
   v_shares int;
   v_settled boolean;
@@ -443,9 +512,11 @@ declare
   v_slip jsonb;
   v_pending_repair jsonb;
   v_last_event jsonb;
+  v_last_by_rule jsonb;
   v_card jsonb;
   v_pending_cfg jsonb;
-  v_unsettled_prev jsonb;
+  v_unsettled_weeks jsonb;
+  v_has_unsettled_stamp boolean := false;
   v_mode text;
   v_money_max int;
   v_min_max int;
@@ -479,13 +550,16 @@ declare
   v_has_card_change boolean := false;
   v_has_reward_change boolean := false;
   v_settle_prev boolean := false;
+  v_target_unsettled jsonb;
+  v_remaining_unsettled jsonb;
   v_settle_wk text;
   v_settle_shares int;
   v_settle_mode text;
   v_settle_money int;
   v_settle_mins int;
   v_log_entry text;
-  v_last_ms bigint;
+  v_rule_last_ms bigint;
+  v_remaining_pending jsonb;
 begin
   -- 1. Authentication & ownership
   if auth.uid() is null then
@@ -517,7 +591,7 @@ begin
     end if;
   end if;
 
-  if p_action not in ('ensure_week', 'sync_parent_tasks') and (p_event_id is null or length(trim(p_event_id)) = 0) then
+  if p_action <> 'ensure_week' and (p_event_id is null or length(trim(p_event_id)) = 0) then
     return jsonb_build_object('ok', false, 'error', 'EVENT_ID_REQUIRED');
   end if;
 
@@ -528,13 +602,50 @@ begin
   for update;
 
   if v_state is null then
-    return jsonb_build_object('ok', false, 'error', 'STATE_NOT_FOUND');
+    if p_action = 'sync_parent_tasks' and p_payload ? 'initialState' and jsonb_typeof(p_payload -> 'initialState') = 'object' then
+      -- First-time onboarding before autosave created the row
+      v_row_existed := false;
+      v_state := (p_payload -> 'initialState') || jsonb_build_object(
+        'weekly10', public.default_weekly10_jsonb(v_now),
+        'tasksRevision', 0,
+        'processedTaskEventIds', '[]'::jsonb
+      );
+    else
+      return jsonb_build_object('ok', false, 'error', 'STATE_NOT_FOUND');
+    end if;
   end if;
 
-  -- Special parent-only action: update parent-defined task catalog (P1-03)
+  -- ============================================================
+  -- P1-01: Versioned & Idempotent Parent Task Configuration Sync
+  -- Supports Planner (preset/add/edit/delete/timetable), Journey & Onboarding
+  -- with FOR UPDATE + tasksRevision CAS + processedTaskEventIds idempotency.
+  -- ============================================================
   if p_action = 'sync_parent_tasks' then
     if not (p_payload ? 'tasks') or jsonb_typeof(p_payload -> 'tasks') <> 'array' then
       return jsonb_build_object('ok', false, 'error', 'INVALID_TASKS_PAYLOAD');
+    end if;
+
+    v_cur_tasks_rev := coalesce((v_state ->> 'tasksRevision')::int, 0);
+    v_task_event_ids := coalesce(v_state -> 'processedTaskEventIds', '[]'::jsonb);
+
+    if v_task_event_ids @> to_jsonb(p_event_id) then
+      return jsonb_build_object(
+        'ok', false,
+        'error', 'DUPLICATE_EVENT',
+        'current_tasks_revision', v_cur_tasks_rev,
+        'current_tasks', coalesce(v_state -> 'tasks', '[]'::jsonb)
+      );
+    end if;
+
+    if v_cur_tasks_rev <> coalesce(p_expected_revision, -1) then
+      return jsonb_build_object(
+        'ok', false,
+        'error', 'CONFLICT_STALE_TASKS_REVISION',
+        'current_tasks_revision', v_cur_tasks_rev,
+        'current_tasks', coalesce(v_state -> 'tasks', '[]'::jsonb),
+        'current_timetable', v_state -> 'timetable',
+        'current_journey', v_state -> 'journey'
+      );
     end if;
 
     v_sanitized_tasks := '[]'::jsonb;
@@ -542,7 +653,6 @@ begin
       if jsonb_typeof(v_task) <> 'object' then
         continue;
       end if;
-      -- Preserve legitimate completion date or clamp completedDate to server VN today
       if coalesce((v_task ->> 'completed')::boolean, false) then
         select elem into v_old_task
         from jsonb_array_elements(coalesce(v_state -> 'tasks', '[]'::jsonb)) elem
@@ -560,18 +670,51 @@ begin
     end loop;
 
     v_state := jsonb_set(v_state, '{tasks}', v_sanitized_tasks, true);
+    v_state := jsonb_set(v_state, '{tasksRevision}', to_jsonb(v_cur_tasks_rev + 1), true);
+    v_state := jsonb_set(v_state, '{processedTaskEventIds}', public.w10_append_event(v_task_event_ids, p_event_id), true);
+
     if p_payload ? 'timetable' then
       v_state := jsonb_set(v_state, '{timetable}', p_payload -> 'timetable', true);
     end if;
+    if p_payload ? 'journey' then
+      v_state := jsonb_set(v_state, '{journey}', coalesce(p_payload -> 'journey', 'null'::jsonb), true);
+    end if;
+    if p_payload ? 'rewards' and jsonb_typeof(p_payload -> 'rewards') = 'array' then
+      v_state := jsonb_set(v_state, '{rewards}', p_payload -> 'rewards', true);
+    end if;
+    if p_payload ? 'parentConfig' and jsonb_typeof(p_payload -> 'parentConfig') = 'object' then
+      v_state := jsonb_set(v_state, '{parentConfig}', p_payload -> 'parentConfig', true);
+    end if;
+    if p_payload ? 'allowance' and jsonb_typeof(p_payload -> 'allowance') = 'object' then
+      v_state := jsonb_set(v_state, '{allowance}', p_payload -> 'allowance', true);
+    end if;
+    if p_payload ? 'onboardingCompleted' then
+      v_state := jsonb_set(v_state, '{onboardingCompleted}', p_payload -> 'onboardingCompleted', true);
+    end if;
+    if p_payload ? 'birthYear' then
+      v_state := jsonb_set(v_state, '{birthYear}', p_payload -> 'birthYear', true);
+    end if;
+    if p_payload ? 'pets' and jsonb_typeof(p_payload -> 'pets') = 'array' then
+      v_state := jsonb_set(v_state, '{pets}', p_payload -> 'pets', true);
+    end if;
+    if p_payload ? 'activePet' then
+      v_state := jsonb_set(v_state, '{activePet}', p_payload -> 'activePet', true);
+    end if;
 
     perform set_config('app.weekly10_rpc', '1', true);
-    update public.game_states
-    set state = v_state, updated_at = v_now
-    where child_id = p_child_id;
+    if v_row_existed then
+      update public.game_states
+      set state = v_state, updated_at = v_now
+      where child_id = p_child_id;
+    else
+      insert into public.game_states (child_id, state, updated_at)
+      values (p_child_id, v_state, v_now);
+    end if;
 
     return jsonb_build_object(
       'ok', true,
       'tasks', v_sanitized_tasks,
+      'tasksRevision', v_cur_tasks_rev + 1,
       'weekly10', coalesce(v_state -> 'weekly10', public.default_weekly10_jsonb(v_now))
     );
   end if;
@@ -592,9 +735,10 @@ begin
   v_slips := coalesce(v_cur -> 'openSlips', '[]'::jsonb);
   v_pending_repair := case when v_cur -> 'pendingRepair' is null or v_cur -> 'pendingRepair' = 'null'::jsonb then null else v_cur -> 'pendingRepair' end;
   v_last_event := case when v_cur -> 'lastEvent' is null or v_cur -> 'lastEvent' = 'null'::jsonb then null else v_cur -> 'lastEvent' end;
+  v_last_by_rule := case when v_cur ? 'lastViolationAtByRule' and jsonb_typeof(v_cur -> 'lastViolationAtByRule') = 'object' then v_cur -> 'lastViolationAtByRule' else '{}'::jsonb end;
   v_card := coalesce(v_cur -> 'stampCard', public.default_weekly10_jsonb(v_now) -> 'stampCard');
   v_pending_cfg := case when v_cur -> 'pendingConfig' is null or v_cur -> 'pendingConfig' = 'null'::jsonb then null else v_cur -> 'pendingConfig' end;
-  v_unsettled_prev := case when v_cur -> 'unsettledPreviousWeek' is null or v_cur -> 'unsettledPreviousWeek' = 'null'::jsonb then null else v_cur -> 'unsettledPreviousWeek' end;
+  v_unsettled_weeks := public.w10_get_unsettled_weeks(v_cur, v_settled_keys);
   v_mode := coalesce(v_cur ->> 'rewardMode', 'stamp_card');
   v_money_max := greatest(0, coalesce((v_cur ->> 'moneyMaxVnd')::int, 50000));
   v_min_max := greatest(0, coalesce((v_cur ->> 'minutesMax')::int, 50));
@@ -625,19 +769,26 @@ begin
       return jsonb_build_object('ok', true, 'noop', true, 'weekly10', v_cur);
     end if;
 
-    -- P1-01: Preserve the active participated week if it was never settled (missed Sunday),
+    -- P1-02 (C4): Append current participated week if unsettled (preserving ALL prior unsettled weeks!),
     -- without ever minting rewards for skipped interim weeks.
-    if v_cur_week < v_now_week and not v_settled and not (v_settled_keys @> to_jsonb(v_cur_week)) then
-      v_unsettled_prev := jsonb_build_object(
+    if v_cur_week < v_now_week
+       and not v_settled
+       and not (v_settled_keys @> to_jsonb(v_cur_week))
+       and not exists (select 1 from jsonb_array_elements(v_unsettled_weeks) e where e ->> 'weekKey' = v_cur_week) then
+      v_unsettled_weeks := v_unsettled_weeks || jsonb_build_array(jsonb_build_object(
         'weekKey', v_cur_week,
         'shares', v_shares,
         'rewardMode', v_mode,
         'moneyMaxVnd', v_money_max,
         'minutesMax', v_min_max
-      );
+      ));
     end if;
 
-    -- Apply deferred pendingConfig on new week rollover (R08)
+    v_has_unsettled_stamp := public.w10_has_unsettled_stamp_week(v_unsettled_weeks);
+
+    -- Apply deferred pendingConfig on new week rollover (R08), EXCEPT stampCard changes
+    -- must wait until all unsettled stamp_card weeks have been settled into the committed card!
+    v_remaining_pending := null;
     if v_pending_cfg is not null then
       if (v_pending_cfg ->> 'rewardMode') in ('stamp_card', 'money', 'minutes') then
         v_mode := v_pending_cfg ->> 'rewardMode';
@@ -648,9 +799,17 @@ begin
       if (v_pending_cfg ? 'minutesMax') and jsonb_typeof(v_pending_cfg -> 'minutesMax') = 'number' then
         v_min_max := greatest(0, floor((v_pending_cfg ->> 'minutesMax')::numeric)::int);
       end if;
+
       v_filled := coalesce((v_card ->> 'filled')::int, 0);
       v_ready := coalesce((v_card ->> 'readyToClaim')::boolean, false);
-      if v_filled = 0 and not v_ready then
+      if v_has_unsettled_stamp then
+        -- Keep stampCard pending changes deferred until prior stamp_card weeks are settled
+        v_remaining_pending := '{}'::jsonb;
+        if v_pending_cfg ? 'stampTarget' then v_remaining_pending := v_remaining_pending || jsonb_build_object('stampTarget', v_pending_cfg -> 'stampTarget'); end if;
+        if v_pending_cfg ? 'stampTitle' then v_remaining_pending := v_remaining_pending || jsonb_build_object('stampTitle', v_pending_cfg -> 'stampTitle'); end if;
+        if v_pending_cfg ? 'stampIcon' then v_remaining_pending := v_remaining_pending || jsonb_build_object('stampIcon', v_pending_cfg -> 'stampIcon'); end if;
+        if v_remaining_pending = '{}'::jsonb then v_remaining_pending := null; end if;
+      elsif v_filled = 0 and not v_ready then
         if (v_pending_cfg ? 'stampTarget') and jsonb_typeof(v_pending_cfg -> 'stampTarget') = 'number'
            and floor((v_pending_cfg ->> 'stampTarget')::numeric)::int in (10, 20, 30) then
           v_card := jsonb_set(v_card, '{target}', to_jsonb(floor((v_pending_cfg ->> 'stampTarget')::numeric)::int), true);
@@ -672,12 +831,14 @@ begin
       'moneyMaxVnd', v_money_max,
       'minutesMax', v_min_max,
       'stampCard', v_card,
-      'pendingConfig', null,
-      'unsettledPreviousWeek', coalesce(v_unsettled_prev, 'null'::jsonb),
+      'pendingConfig', coalesce(v_remaining_pending, 'null'::jsonb),
+      'unsettledWeeks', v_unsettled_weeks,
+      'unsettledPreviousWeek', coalesce(v_unsettled_weeks -> 0, 'null'::jsonb),
       'openSlips', '[]'::jsonb,
       'lastRecoveredDate', '',
       'pendingRepair', null,
       'lastEvent', null,
+      'lastViolationAtByRule', '{}'::jsonb,
       'settled', (v_settled_keys @> to_jsonb(v_now_week)),
       'processedEventIds', public.w10_append_event(v_event_ids, p_event_id),
       'logs', public.w10_prepend_log(v_cur -> 'logs', v_today || ': Tuần mới ' || v_now_week || ' bắt đầu (10/10 phần quà)')
@@ -755,17 +916,23 @@ begin
     );
 
   elsif p_action = 'record_violation' then
-    -- P1-01: App left open across week boundary -> rollover cleanly while preserving unsettledPreviousWeek
+    -- P1-01/P1-02: App left open across week boundary -> rollover cleanly preserving ALL unsettledWeeks
     if v_cur_week < v_now_week then
-      if not v_settled and not (v_settled_keys @> to_jsonb(v_cur_week)) then
-        v_unsettled_prev := jsonb_build_object(
+      if not v_settled
+         and not (v_settled_keys @> to_jsonb(v_cur_week))
+         and not exists (select 1 from jsonb_array_elements(v_unsettled_weeks) e where e ->> 'weekKey' = v_cur_week) then
+        v_unsettled_weeks := v_unsettled_weeks || jsonb_build_array(jsonb_build_object(
           'weekKey', v_cur_week,
           'shares', v_shares,
           'rewardMode', v_mode,
           'moneyMaxVnd', v_money_max,
           'minutesMax', v_min_max
-        );
+        ));
       end if;
+
+      v_has_unsettled_stamp := public.w10_has_unsettled_stamp_week(v_unsettled_weeks);
+      v_remaining_pending := null;
+
       if v_pending_cfg is not null then
         if (v_pending_cfg ->> 'rewardMode') in ('stamp_card', 'money', 'minutes') then
           v_mode := v_pending_cfg ->> 'rewardMode';
@@ -778,7 +945,13 @@ begin
         end if;
         v_filled := coalesce((v_card ->> 'filled')::int, 0);
         v_ready := coalesce((v_card ->> 'readyToClaim')::boolean, false);
-        if v_filled = 0 and not v_ready then
+        if v_has_unsettled_stamp then
+          v_remaining_pending := '{}'::jsonb;
+          if v_pending_cfg ? 'stampTarget' then v_remaining_pending := v_remaining_pending || jsonb_build_object('stampTarget', v_pending_cfg -> 'stampTarget'); end if;
+          if v_pending_cfg ? 'stampTitle' then v_remaining_pending := v_remaining_pending || jsonb_build_object('stampTitle', v_pending_cfg -> 'stampTitle'); end if;
+          if v_pending_cfg ? 'stampIcon' then v_remaining_pending := v_remaining_pending || jsonb_build_object('stampIcon', v_pending_cfg -> 'stampIcon'); end if;
+          if v_remaining_pending = '{}'::jsonb then v_remaining_pending := null; end if;
+        elsif v_filled = 0 and not v_ready then
           if (v_pending_cfg ? 'stampTarget') and jsonb_typeof(v_pending_cfg -> 'stampTarget') = 'number'
              and floor((v_pending_cfg ->> 'stampTarget')::numeric)::int in (10, 20, 30) then
             v_card := jsonb_set(v_card, '{target}', to_jsonb(floor((v_pending_cfg ->> 'stampTarget')::numeric)::int), true);
@@ -790,13 +963,14 @@ begin
             v_card := jsonb_set(v_card, '{icon}', to_jsonb(left(v_pending_cfg ->> 'stampIcon', 8)), true);
           end if;
         end if;
-        v_pending_cfg := null;
       end if;
+
       v_cur_week := v_now_week;
       v_shares := 10;
       v_slips := '[]'::jsonb;
       v_pending_repair := null;
       v_last_event := null;
+      v_last_by_rule := '{}'::jsonb;
       v_settled := (v_settled_keys @> to_jsonb(v_now_week));
       v_cur := v_cur || jsonb_build_object(
         'weekKey', v_now_week,
@@ -805,12 +979,14 @@ begin
         'moneyMaxVnd', v_money_max,
         'minutesMax', v_min_max,
         'stampCard', v_card,
-        'pendingConfig', null,
-        'unsettledPreviousWeek', coalesce(v_unsettled_prev, 'null'::jsonb),
+        'pendingConfig', coalesce(v_remaining_pending, 'null'::jsonb),
+        'unsettledWeeks', v_unsettled_weeks,
+        'unsettledPreviousWeek', coalesce(v_unsettled_weeks -> 0, 'null'::jsonb),
         'openSlips', '[]'::jsonb,
         'lastRecoveredDate', '',
         'pendingRepair', null,
         'lastEvent', null,
+        'lastViolationAtByRule', '{}'::jsonb,
         'settled', v_settled
       );
     end if;
@@ -829,17 +1005,13 @@ begin
       return jsonb_build_object('ok', false, 'error', 'RULE_NOT_FOUND', 'current_weekly10', v_cur);
     end if;
 
-    -- P1-02 / R05: Server-authoritative 10-second dedup for same rule regardless of eventId
-    if v_last_event is not null
-       and (v_last_event ->> 'type') in ('violation', 'familiarize')
-       and (v_last_event ->> 'ruleId') = v_target_rule_id
-       and (v_last_event ->> 'weekKey') = v_cur_week
-       and (v_last_event ? 'atMs') then
-      v_last_ms := coalesce((v_last_event ->> 'atMs')::bigint, 0);
-      if v_now_ms >= v_last_ms and (v_now_ms - v_last_ms) < 10000 then
-        return jsonb_build_object('ok', false, 'error', 'DUPLICATE_VIOLATION_COOLDOWN', 'current_weekly10', v_cur);
-      end if;
+    -- P1-03 (C4) / R05: Per-rule 10-second dedup via lastViolationAtByRule (blocks A -> B -> A within 10s!)
+    v_rule_last_ms := coalesce((v_last_by_rule ->> v_target_rule_id)::bigint, 0);
+    if v_rule_last_ms > 0 and v_now_ms >= v_rule_last_ms and (v_now_ms - v_rule_last_ms) < 10000 then
+      return jsonb_build_object('ok', false, 'error', 'DUPLICATE_VIOLATION_COOLDOWN', 'current_weekly10', v_cur);
     end if;
+
+    v_last_by_rule := v_last_by_rule || jsonb_build_object(v_target_rule_id, v_now_ms);
 
     -- R03: First slip on new rule familiarizes (0 deduction)
     if coalesce((v_rule ->> 'familiarized')::boolean, false) = false then
@@ -852,6 +1024,7 @@ begin
         'revision', v_cur_rev + 1,
         'rules', v_new_rules,
         'lastEvent', jsonb_build_object('type', 'familiarize', 'ruleId', v_target_rule_id, 'weekKey', v_cur_week, 'dateKey', v_today, 'atMs', v_now_ms),
+        'lastViolationAtByRule', v_last_by_rule,
         'processedEventIds', public.w10_append_event(v_event_ids, p_event_id),
         'logs', public.w10_prepend_log(v_cur -> 'logs', v_today || ': Nhắc làm quen lần đầu "' || (v_rule ->> 'title') || '" (0 trừ)')
       );
@@ -861,6 +1034,7 @@ begin
       -- B04: Already 0/10 -> no negative, no recovery slip
       v_next := v_cur || jsonb_build_object(
         'revision', v_cur_rev + 1,
+        'lastViolationAtByRule', v_last_by_rule,
         'processedEventIds', public.w10_append_event(v_event_ids, p_event_id),
         'logs', public.w10_prepend_log(v_cur -> 'logs', v_today || ': Ghi nhận "' || (v_rule ->> 'title') || '" (đã 0/10, không trừ âm)')
       );
@@ -883,6 +1057,7 @@ begin
         'shares', v_shares,
         'openSlips', v_slips || jsonb_build_array(v_slip),
         'lastEvent', jsonb_build_object('type', 'violation', 'slipId', v_slip_id, 'ruleId', v_target_rule_id, 'weekKey', v_cur_week, 'dateKey', v_today, 'atMs', v_now_ms),
+        'lastViolationAtByRule', v_last_by_rule,
         'processedEventIds', public.w10_append_event(v_event_ids, p_event_id),
         'logs', public.w10_prepend_log(v_cur -> 'logs', v_today || ': Vi phạm "' || (v_rule ->> 'title') || '" (-1 phần → ' || v_shares || '/10)')
       );
@@ -900,8 +1075,12 @@ begin
       return jsonb_build_object('ok', false, 'error', 'STALE_UNDO', 'current_weekly10', v_cur);
     end if;
 
+    v_target_rule_id := coalesce(v_last_event ->> 'ruleId', '');
+    if v_target_rule_id <> '' then
+      v_last_by_rule := v_last_by_rule - v_target_rule_id;
+    end if;
+
     if (v_last_event ->> 'type') = 'familiarize' then
-      v_target_rule_id := v_last_event ->> 'ruleId';
       select jsonb_agg(
         case when elem ->> 'id' = v_target_rule_id then elem || '{"familiarized": false}'::jsonb else elem end
       ) into v_new_rules
@@ -911,6 +1090,7 @@ begin
         'revision', v_cur_rev + 1,
         'rules', v_new_rules,
         'lastEvent', null,
+        'lastViolationAtByRule', v_last_by_rule,
         'processedEventIds', public.w10_append_event(v_event_ids, p_event_id),
         'logs', public.w10_prepend_log(v_cur -> 'logs', v_today || ': Hoàn tác nhắc làm quen nhầm')
       );
@@ -943,6 +1123,7 @@ begin
         'openSlips', v_slips,
         'pendingRepair', coalesce(v_pending_repair, 'null'::jsonb),
         'lastEvent', null,
+        'lastViolationAtByRule', v_last_by_rule,
         'processedEventIds', public.w10_append_event(v_event_ids, p_event_id),
         'logs', public.w10_prepend_log(v_cur -> 'logs', v_today || ': Hoàn tác vi phạm nhầm (+1 → ' || v_shares || '/10)')
       );
@@ -1008,20 +1189,41 @@ begin
 
   elsif p_action = 'settle_week' then
     v_settle_prev := (coalesce(p_payload ->> 'target', '') = 'previous')
-      or (v_unsettled_prev is not null and coalesce(p_payload ->> 'weekKey', '') = (v_unsettled_prev ->> 'weekKey'));
+      or (
+        coalesce(p_payload ->> 'weekKey', '') <> ''
+        and exists (select 1 from jsonb_array_elements(v_unsettled_weeks) e where e ->> 'weekKey' = p_payload ->> 'weekKey')
+      );
 
     if v_settle_prev then
-      if v_unsettled_prev is null then
+      if jsonb_array_length(v_unsettled_weeks) = 0 then
         return jsonb_build_object('ok', false, 'error', 'NO_UNSETTLED_PREVIOUS_WEEK', 'current_weekly10', v_cur);
       end if;
-      v_settle_wk := v_unsettled_prev ->> 'weekKey';
+
+      if coalesce(p_payload ->> 'weekKey', '') <> '' then
+        select elem into v_target_unsettled
+        from jsonb_array_elements(v_unsettled_weeks) elem
+        where elem ->> 'weekKey' = p_payload ->> 'weekKey'
+        limit 1;
+      else
+        v_target_unsettled := v_unsettled_weeks -> 0;
+      end if;
+
+      if v_target_unsettled is null then
+        return jsonb_build_object('ok', false, 'error', 'NO_UNSETTLED_PREVIOUS_WEEK', 'current_weekly10', v_cur);
+      end if;
+
+      v_settle_wk := v_target_unsettled ->> 'weekKey';
       if v_settled_keys @> to_jsonb(v_settle_wk) then
         return jsonb_build_object('ok', false, 'error', 'WEEK_ALREADY_SETTLED', 'current_weekly10', v_cur);
       end if;
-      v_settle_shares := greatest(0, least(10, coalesce((v_unsettled_prev ->> 'shares')::int, 0)));
-      v_settle_mode := coalesce(v_unsettled_prev ->> 'rewardMode', 'stamp_card');
-      v_settle_money := greatest(0, coalesce((v_unsettled_prev ->> 'moneyMaxVnd')::int, 50000));
-      v_settle_mins := greatest(0, coalesce((v_unsettled_prev ->> 'minutesMax')::int, 50));
+      v_settle_shares := greatest(0, least(10, coalesce((v_target_unsettled ->> 'shares')::int, 0)));
+      v_settle_mode := coalesce(v_target_unsettled ->> 'rewardMode', 'stamp_card');
+      v_settle_money := greatest(0, coalesce((v_target_unsettled ->> 'moneyMaxVnd')::int, 50000));
+      v_settle_mins := greatest(0, coalesce((v_target_unsettled ->> 'minutesMax')::int, 50));
+
+      select coalesce(jsonb_agg(elem), '[]'::jsonb) into v_remaining_unsettled
+      from jsonb_array_elements(v_unsettled_weeks) elem
+      where elem ->> 'weekKey' <> v_settle_wk;
     else
       if v_settled or (v_settled_keys @> to_jsonb(v_cur_week)) then
         return jsonb_build_object('ok', false, 'error', 'WEEK_ALREADY_SETTLED', 'current_weekly10', v_cur);
@@ -1035,6 +1237,7 @@ begin
       v_settle_mode := v_mode;
       v_settle_money := v_money_max;
       v_settle_mins := v_min_max;
+      v_remaining_unsettled := v_unsettled_weeks;
     end if;
 
     if v_settle_mode = 'money' then
@@ -1066,7 +1269,8 @@ begin
     if v_settle_prev then
       v_next := v_cur || jsonb_build_object(
         'revision', v_cur_rev + 1,
-        'unsettledPreviousWeek', null,
+        'unsettledWeeks', v_remaining_unsettled,
+        'unsettledPreviousWeek', coalesce(v_remaining_unsettled -> 0, 'null'::jsonb),
         'settledWeekKeys', v_settled_keys,
         'stampCard', v_card,
         'processedEventIds', public.w10_append_event(v_event_ids, p_event_id),
@@ -1076,6 +1280,8 @@ begin
       v_next := v_cur || jsonb_build_object(
         'revision', v_cur_rev + 1,
         'settled', true,
+        'unsettledWeeks', v_remaining_unsettled,
+        'unsettledPreviousWeek', coalesce(v_remaining_unsettled -> 0, 'null'::jsonb),
         'settledWeekKeys', v_settled_keys,
         'stampCard', v_card,
         'pendingRepair', null,
@@ -1112,8 +1318,8 @@ begin
     v_filled := coalesce((v_card ->> 'filled')::int, 0);
     v_target := coalesce((v_card ->> 'target')::int, 20);
     v_ready := coalesce((v_card ->> 'readyToClaim')::boolean, false);
+    v_has_unsettled_stamp := public.w10_has_unsettled_stamp_week(v_unsettled_weeks);
 
-    -- P1-02: Support canceling pendingConfig before it takes effect
     if coalesce((p_payload ->> 'clearPendingConfig')::boolean, false) then
       v_pending_cfg := null;
     end if;
@@ -1143,13 +1349,11 @@ begin
       or v_req_icon <> coalesce(v_card ->> 'icon', '📚')
     );
 
-    -- P1-01: Commitment lock when filled > 0 or readyToClaim
-    if (v_filled > 0 or v_ready) and v_has_card_change then
+    -- P1-01/P1-02: Commitment lock when filled > 0, readyToClaim, OR unsettled stamp_card week exists
+    if (v_filled > 0 or v_ready or v_has_unsettled_stamp) and v_has_card_change then
       return jsonb_build_object('ok', false, 'error', 'STAMP_CARD_LOCKED_IN_PROGRESS', 'current_weekly10', v_cur);
     end if;
 
-    -- P1-02 / R08: Lock ALL reward & stampCard config by weekly cycle (!settled),
-    -- NOT by revision > 0. Mid-week changes always stage into pendingConfig for next week.
     v_req_mode := case when (p_payload ->> 'rewardMode') in ('stamp_card', 'money', 'minutes') then (p_payload ->> 'rewardMode') else null end;
     v_req_money := case when p_payload ? 'moneyMaxVnd' and jsonb_typeof(p_payload -> 'moneyMaxVnd') = 'number' then greatest(0, floor((p_payload ->> 'moneyMaxVnd')::numeric)::int) else null end;
     v_req_mins := case when p_payload ? 'minutesMax' and jsonb_typeof(p_payload -> 'minutesMax') = 'number' then greatest(0, floor((p_payload ->> 'minutesMax')::numeric)::int) else null end;
@@ -1161,7 +1365,6 @@ begin
     );
 
     if not v_settled or coalesce((p_payload ->> 'deferToNextWeek')::boolean, false) then
-      -- Active week: never mutate current week's reward commitment directly; stage/edit pendingConfig
       if v_has_reward_change or v_has_card_change or (v_pending_cfg is not null and (p_payload ? 'rewardMode' or p_payload ? 'moneyMaxVnd' or p_payload ? 'minutesMax' or p_payload ? 'stampTarget' or p_payload ? 'stampTitle' or p_payload ? 'stampIcon')) then
         v_pending_cfg := coalesce(v_pending_cfg, '{}'::jsonb);
 
@@ -1197,7 +1400,6 @@ begin
         end if;
       end if;
     else
-      -- Week already settled: safe to update directly for next cycle
       if v_has_card_change then
         v_card := v_card || jsonb_build_object(
           'target', v_req_target,
@@ -1240,6 +1442,8 @@ begin
       'minutesMax', v_min_max,
       'stampCard', v_card,
       'pendingConfig', coalesce(v_pending_cfg, 'null'::jsonb),
+      'unsettledWeeks', v_unsettled_weeks,
+      'unsettledPreviousWeek', coalesce(v_unsettled_weeks -> 0, 'null'::jsonb),
       'rules', v_rules,
       'processedEventIds', public.w10_append_event(v_event_ids, p_event_id)
     );

@@ -99,14 +99,18 @@ export default function ManageTab() {
     if (tpl.durationMin) setTaskDuration(tpl.durationMin);
   };
 
-  const handleAddTask = (e) => {
+  const handleAddTask = async (e) => {
     e.preventDefault();
     if (!taskTitle.trim()) return;
-    addCustomTask(taskTitle.trim(), taskExp, taskCategory, taskIsMandatory, taskExp, taskEnergy, taskVerify, taskDuration, taskCoin);
-    setTaskTitle("");
-    setTaskIsMandatory(false);
-    setTaskCoin(0);
-    showFlash("Đã thêm nhiệm vụ mới! ✅");
+    const r = await addCustomTask(taskTitle.trim(), taskExp, taskCategory, taskIsMandatory, taskExp, taskEnergy, taskVerify, taskDuration, taskCoin);
+    if (r?.success) {
+      setTaskTitle("");
+      setTaskIsMandatory(false);
+      setTaskCoin(0);
+      showFlash("Đã thêm nhiệm vụ mới! ✅");
+    } else if (r?.error === "CONFLICT_STALE_TASKS_REVISION") {
+      showFlash("Danh sách nhiệm vụ vừa thay đổi trên thiết bị khác — đã tải bản mới nhất.");
+    }
   };
 
   // ----- #2: Sửa gợi ý nhiệm vụ (inline edit) -----
@@ -132,12 +136,16 @@ export default function ManageTab() {
     setEdit(null);
   };
 
-  const handleSaveEdit = (e) => {
+  const handleSaveEdit = async (e) => {
     e.preventDefault();
     if (!edit || !edit.title.trim()) return;
-    updateTask(editId, edit);
-    cancelEdit();
-    showFlash("Đã cập nhật nhiệm vụ! ✏️");
+    const r = await updateTask(editId, edit);
+    if (r?.success) {
+      cancelEdit();
+      showFlash("Đã cập nhật nhiệm vụ! ✏️");
+    } else if (r?.error === "CONFLICT_STALE_TASKS_REVISION") {
+      showFlash("Danh sách nhiệm vụ vừa thay đổi trên thiết bị khác — đã tải bản mới nhất.");
+    }
   };
 
   // ----- Reward form -----
@@ -240,7 +248,11 @@ export default function ManageTab() {
                 <p className="text-[11px] font-bold text-terracotta">{t("game.habit.missDays", { n: tk.missStreak || 0 })}</p>
               </div>
               <button
-                onClick={() => { splitTask(tk.id); showFlash(t("game.habit.splitDone")); }}
+                onClick={async () => {
+                  const r = await splitTask(tk.id);
+                  if (r?.success) showFlash(t("game.habit.splitDone"));
+                  else if (r?.error === "CONFLICT_STALE_TASKS_REVISION") showFlash("Danh sách nhiệm vụ vừa thay đổi trên thiết bị khác — đã tải bản mới nhất.");
+                }}
                 className="min-h-tap flex-shrink-0 bg-forest text-white text-[10px] font-black px-3 rounded-xl active:scale-95 transition-transform"
               >
                 {t("game.habit.split")}

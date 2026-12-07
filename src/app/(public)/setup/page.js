@@ -225,10 +225,9 @@ export default function SetupWizardPage() {
       setParentPin(pin1);
     }
 
-    // P0: Áp dụng setup nguyên tử — bỏ 11 DEFAULT_TASKS rác, nạp lộ trình + việc đúng tuổi,
-    // đồng bộ tiền tệ quà theo Quỹ tiêu vặt và tặng Starter Pet Kit cho Ngày 1.
+    // P0 + P1-01: Áp dụng setup nguyên tử qua PIN-gated RPC (chờ server ACK với cloud child)
     const extraTasks = TASKS_BY_AGE[ageBand].filter((_, i) => checkedTasks[i]);
-    const setupRes = applyOnboardingSetup({
+    const setupRes = await applyOnboardingSetup({
       ageBand,
       painpoints,
       selfStart,
@@ -240,7 +239,12 @@ export default function SetupWizardPage() {
       allowanceBudgetVnd: allowanceOn ? allowanceBudgetVnd : 0,
       allowancePeriod: "week",
       birthYear,
+      parentPin: pin1,
     });
+    if (!setupRes?.success) {
+      setPinError("Không thể đồng bộ kế hoạch ban đầu lên máy chủ, bố mẹ thử lại nhé!");
+      return;
+    }
     if (selectedJourney && setupRes.success) {
       track("journey_started", { id: selectedJourney, source: "onboarding" });
     }

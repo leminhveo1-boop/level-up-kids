@@ -110,11 +110,15 @@ function ActiveJourneyCard({ status, charName, cancelJourney, showFlash }) {
       </div>
 
       <button
-        onClick={() => {
+        onClick={async () => {
           if (confirm(`Dừng lộ trình "${def.title}" của ${charName}? Tiến độ tuần sẽ mất.`)) {
-            cancelJourney();
-            track("journey_cancelled", { id: def.id, week });
-            showFlash("Đã dừng lộ trình. Có thể bắt đầu lộ trình khác bất cứ lúc nào! 🛤️");
+            const r = await cancelJourney();
+            if (r?.success) {
+              track("journey_cancelled", { id: def.id, week });
+              showFlash("Đã dừng lộ trình. Có thể bắt đầu lộ trình khác bất cứ lúc nào! 🛤️");
+            } else if (r?.error === "CONFLICT_STALE_TASKS_REVISION") {
+              showFlash("Kế hoạch vừa cập nhật trên thiết bị khác — đã tải bản mới nhất.");
+            }
           }
         }}
         className="w-full min-h-tap bg-white border border-sand text-gray-400 text-scale-2xs font-black rounded-xl flex items-center justify-center gap-1.5 active:scale-[0.98] transition-transform"
@@ -175,9 +179,9 @@ function JourneyPicker({ startJourney, showFlash, intake, saveIntake }) {
             <p className="text-scale-2xs text-gray-500 font-medium leading-snug">{j.goal}</p>
           </div>
           <button
-            onClick={() => {
-              const r = startJourney(j.id);
-              if (r.success) {
+            onClick={async () => {
+              const r = await startJourney(j.id);
+              if (r?.success) {
                 saveIntake(band, painpoints);
                 track("journey_started", {
                   id: j.id,
@@ -186,6 +190,8 @@ function JourneyPicker({ startJourney, showFlash, intake, saveIntake }) {
                   painpoints: painpoints.join(","),
                 });
                 showFlash(`Đã bắt đầu lộ trình "${j.title}"! Nhiệm vụ tuần 1 đã vào bảng của con. 🛤️`);
+              } else if (r?.error === "CONFLICT_STALE_TASKS_REVISION") {
+                showFlash("Kế hoạch vừa cập nhật trên thiết bị khác — đã tải bản mới nhất.");
               }
             }}
             className="min-h-tap flex-shrink-0 bg-forest text-white text-scale-2xs font-black px-3 rounded-xl active:scale-95 transition-transform"

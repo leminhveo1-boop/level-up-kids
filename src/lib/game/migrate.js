@@ -188,6 +188,7 @@ export function migrateState(data) {
     todayReview: data.todayReview || null,
     remindersToday: Number.isFinite(data.remindersToday) ? Math.max(0, Math.trunc(data.remindersToday)) : 0,
     weekly10: normalizeWeekly10(data.weekly10),
+    tasksRevision: Number.isInteger(data.tasksRevision) && data.tasksRevision >= 0 ? data.tasksRevision : 0,
     coPlan: data.coPlan && typeof data.coPlan === "object"
       ? {
           weekGoal: String(data.coPlan.weekGoal || "").slice(0, 160),

@@ -228,16 +228,31 @@ export default function RoutinePlannerCard({ showFlash }) {
     await updateWeekly10Config({ rules: nextRules });
   };
 
-  const handleApplyPreset = (presetId) => {
-    const r = applyRoutinePreset(presetId);
-    if (r.success) showFlash(`Đã nạp mẫu "${ROUTINE_PRESETS[presetId].name}" (${r.count} việc theo buổi).`);
+  const reportTaskSyncError = (r) => {
+    if (!r || r.success) return false;
+    if (r.error === "CONFLICT_STALE_TASKS_REVISION") {
+      showFlash("Kế hoạch vừa được chỉnh từ thiết bị khác — đã tải bản mới nhất, bố mẹ kiểm tra lại nhé.");
+      return true;
+    }
+    if (r.error === "UNAUTHORIZED_PARENT_PIN") {
+      showFlash("Cần xác thực mã PIN Phòng Bố Mẹ để lưu thay đổi kế hoạch.");
+      return true;
+    }
+    return false;
+  };
+
+  const handleApplyPreset = async (presetId) => {
+    const r = await applyRoutinePreset(presetId);
+    if (!reportTaskSyncError(r) && r?.success) {
+      showFlash(`Đã nạp mẫu "${ROUTINE_PRESETS[presetId].name}" (${r.count} việc theo buổi).`);
+    }
   };
 
   const toggleCustomDay = (dayKey) => {
     setNewDays((prev) => (prev.includes(dayKey) ? prev.filter((d) => d !== dayKey) : [...prev, dayKey]));
   };
 
-  const handleSaveNewTask = (e) => {
+  const handleSaveNewTask = async (e) => {
     e.preventDefault();
     if (!newTitle.trim()) return;
     const schedule =
@@ -247,7 +262,7 @@ export default function RoutinePlannerCard({ showFlash }) {
         ? { type: "once", dueDate: newDueDate }
         : { type: newSchedType };
 
-    addCustomTask(
+    const r = await addCustomTask(
       newTitle.trim(),
       15,
       newDuration > 0 ? "intellect" : "discipline",
@@ -259,6 +274,7 @@ export default function RoutinePlannerCard({ showFlash }) {
       0,
       { timeBlock: newBlock, schedule, enabled: true }
     );
+    if (reportTaskSyncError(r) || !r?.success) return;
     setNewTitle("");
     setNewMandatory(false);
     setNewDuration(0);
@@ -266,9 +282,10 @@ export default function RoutinePlannerCard({ showFlash }) {
     showFlash("Đã thêm việc mới vào kế hoạch!");
   };
 
-  const handleImportTt = () => {
-    const r = importTimetableRoutine(ttText, ttMode);
-    if (r.success) showFlash(`Đã nạp ${r.count} việc học từ TKB vào lịch theo buổi.`);
+  const handleImportTt = async () => {
+    const r = await importTimetableRoutine(ttText, ttMode);
+    if (reportTaskSyncError(r)) return;
+    if (r?.success) showFlash(`Đã nạp ${r.count} việc học từ TKB vào lịch theo buổi.`);
     else showFlash("Chưa nhận ra dòng TKB (ví dụ: T2: Toán, Tiếng Việt).");
   };
 
@@ -564,7 +581,10 @@ export default function RoutinePlannerCard({ showFlash }) {
                   >
                     <button
                       type="button"
-                      onClick={() => updateTask(tk.id, { enabled: tk.enabled === false })}
+                      onClick={async () => {
+                        const r = await updateTask(tk.id, { enabled: tk.enabled === false });
+                        reportTaskSyncError(r);
+                      }}
                       className={`min-h-[32px] px-2 rounded-lg text-[11px] font-bold border flex-shrink-0 ${
                         tk.enabled === false
                           ? "bg-white border-sand text-gray-400"
@@ -583,9 +603,9 @@ export default function RoutinePlannerCard({ showFlash }) {
                     </div>
                     <button
                       type="button"
-                      onClick={() => {
-                        deleteTask(tk.id);
-                        showFlash("Đã xóa việc khỏi kế hoạch.");
+                      onClick={async () => {
+                        const r = await deleteTask(tk.id);
+                        if (!reportTaskSyncError(r) && r?.success) showFlash("Đã xóa việc khỏi kế hoạch.");
                       }}
                       aria-label="Xóa việc"
                       className="w-9 h-9 rounded-lg border border-sand text-gray-400 hover:text-terracotta flex items-center justify-center flex-shrink-0"

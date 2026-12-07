@@ -48,7 +48,13 @@ export default function TimetableSection({ showFlash }) {
   const [quickText, setQuickText] = useState("");
   const [quickError, setQuickError] = useState("");
 
-  const commit = (next) => setTimetable(next);
+  const commit = async (next) => {
+    const r = await setTimetable(next);
+    if (r?.error === "CONFLICT_STALE_TASKS_REVISION") {
+      showFlash?.("Thời khóa biểu vừa cập nhật trên thiết bị khác — đã tải bản mới nhất.");
+    }
+    return r;
+  };
 
   const addSubject = (e) => {
     e.preventDefault();

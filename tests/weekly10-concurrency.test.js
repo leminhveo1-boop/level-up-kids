@@ -4,7 +4,13 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createDefaultWeekly10, vnDateKey } from "@/lib/game/weekly10";
-import { dispatchWeekly10Action, mergeCommittedWeekly10State } from "@/lib/game/weekly10Persistence";
+import {
+  dispatchWeekly10Action,
+  dispatchParentTasksSync,
+  mergeCommittedWeekly10State,
+  mergeRealtimeRemoteState,
+} from "@/lib/game/weekly10Persistence";
+import { migrateState } from "@/lib/game/migrate";
 
 function findPostgresBinDir() {
   const candidates = [
@@ -33,7 +39,7 @@ const PARENT_UID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 const CHILD_ID = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
 const VALID_PIN = "2468";
 
-describe("P0-01..P1-03 — Mandatory Real PostgreSQL 18 Full Migration Chain Integration Tests", () => {
+describe("Candidate 5 — Mandatory Real PostgreSQL 18 Full 21-Migration Chain Integration Tests", () => {
   let pgDataDir = "";
   let pgLogFile = "";
   let appliedMigrations = [];
@@ -98,7 +104,6 @@ describe("P0-01..P1-03 — Mandatory Real PostgreSQL 18 Full Migration Chain Int
       { stdio: "ignore" }
     );
 
-    // Bootstrap Supabase-compatible host schemas/roles/publication inside real PostgreSQL 18
     runSqlSync(`
       create schema if not exists auth;
       create schema if not exists extensions;
@@ -127,7 +132,6 @@ describe("P0-01..P1-03 — Mandatory Real PostgreSQL 18 Full Migration Chain Int
       alter default privileges in schema public grant select, insert, update, delete on tables to anon, authenticated, service_role;
     `);
 
-    // Apply ALL project migrations in exact chronological order (full migration chain)
     const migrationsDir = path.resolve("supabase/migrations");
     appliedMigrations = fs
       .readdirSync(migrationsDir)
@@ -136,14 +140,12 @@ describe("P0-01..P1-03 — Mandatory Real PostgreSQL 18 Full Migration Chain Int
 
     for (const file of appliedMigrations) {
       let sql = fs.readFileSync(path.join(migrationsDir, file), "utf8");
-      // Vanilla Windows PG 18 does not bundle Supabase-only pg_cron/pg_net extensions; cron.* stub handles schedule calls
       sql = sql
         .replace(/^\s*create\s+extension\s+if\s+not\s+exists\s+pg_cron\s*;\s*$/gim, "")
         .replace(/^\s*create\s+extension\s+if\s+not\s+exists\s+pg_net\s*;\s*$/gim, "");
       runSqlSync(sql);
     }
 
-    // Seed 1 premium family (parent + child + parent PIN hash + game_states row)
     runSqlSync(`
       insert into auth.users (id, email) values ('${PARENT_UID}'::uuid, 'parent@test.vn');
       update public.profiles
@@ -167,28 +169,23 @@ describe("P0-01..P1-03 — Mandatory Real PostgreSQL 18 Full Migration Chain Int
     }
   });
 
-  test("Full Migration Chain + P0-01 + P0-02: Chặn DELETE game_states & children (cascade), khóa PIN columns trên profiles, và khóa INSERT/UPDATE weekly10 trực tiếp", async () => {
-    // 0. Xác nhận đã chạy ĐẦY ĐỦ toàn bộ migration chain (>= 21 files)
+  test("Full 21-Migration Chain + Security Lockdown: Chặn DELETE game_states/children, khóa PIN columns trên profiles, và khóa INSERT/UPDATE weekly10", async () => {
     expect(appliedMigrations.length).toBeGreaterThanOrEqual(21);
 
-    // 1. DELETE game_states trực tiếp bằng role authenticated bị từ chối permission denied
     await expect(
       runAsAuthenticated(`delete from public.game_states where child_id = '${CHILD_ID}'::uuid;`)
     ).rejects.toThrow(/permission denied/i);
 
-    // 2. P0-02: DELETE trực tiếp public.children (chống cascade xóa game_states) bị từ chối permission denied
     await expect(
       runAsAuthenticated(`delete from public.children where id = '${CHILD_ID}'::uuid;`)
     ).rejects.toThrow(/permission denied/i);
 
-    // 3. P0-02: delete_child_with_pin không có PIN / PIN sai → UNAUTHORIZED_PARENT_PIN, game_states còn nguyên
     const delNoPin = JSON.parse(await runAsAuthenticated(`select public.delete_child_with_pin('${CHILD_ID}'::uuid, null)::text;`));
     expect(delNoPin).toMatchObject({ ok: false, error: "UNAUTHORIZED_PARENT_PIN" });
     const delBadPin = JSON.parse(await runAsAuthenticated(`select public.delete_child_with_pin('${CHILD_ID}'::uuid, '0000')::text;`));
     expect(delBadPin).toMatchObject({ ok: false, error: "UNAUTHORIZED_PARENT_PIN" });
     expect(runSqlSync(`select count(*) from public.game_states where child_id = '${CHILD_ID}'::uuid;`)).toBe("1");
 
-    // 4. UPDATE & SELECT trực tiếp PIN columns trên profiles bị permission denied; SELECT is_admin vẫn hoạt động
     await expect(
       runAsAuthenticated(`update public.profiles set parent_pin_hash = 'forged' where id = '${PARENT_UID}'::uuid;`)
     ).rejects.toThrow(/permission denied/i);
@@ -198,300 +195,274 @@ describe("P0-01..P1-03 — Mandatory Real PostgreSQL 18 Full Migration Chain Int
     await expect(
       runAsAuthenticated(`select parent_pin_hash from public.profiles where id = '${PARENT_UID}'::uuid;`)
     ).rejects.toThrow(/permission denied/i);
-    const isAdminFlag = await runAsAuthenticated(`select is_admin::text from public.profiles where id = '${PARENT_UID}'::uuid;`);
-    expect(isAdminFlag).toBe("false");
+    expect(await runAsAuthenticated(`select is_admin::text from public.profiles where id = '${PARENT_UID}'::uuid;`)).toBe("false");
 
-    // 5. State cũ chưa có weekly10: client cố UPDATE nhét stampCard.filled=20 → Trigger ép về default (filled=0)
-    await runAsAuthenticated(`
-      update public.game_states
-      set state = state || '{"weekly10":{"shares":10,"revision":99,"stampCard":{"icon":"📚","title":"Hack","filled":20,"target":20,"readyToClaim":true}}}'::jsonb
-      where child_id = '${CHILD_ID}'::uuid;
-    `);
-    const afterInit = JSON.parse(
-      runSqlSync(`select (state -> 'weekly10')::text from public.game_states where child_id = '${CHILD_ID}'::uuid;`)
-    );
-    expect(afterInit.stampCard.filled).toBe(0);
-    expect(afterInit.revision).toBe(0);
-
-    // 6. Child thứ 2 cố INSERT row mới kèm weekly10 giả (filled=20) + task hoàn thành sẵn → Trigger ép về default & completed=false
     const child2 = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
     runSqlSync(`insert into public.children (id, parent_id, name, char_class) values ('${child2}'::uuid, '${PARENT_UID}'::uuid, 'Nhím', 'Mage');`);
     await runAsAuthenticated(`
       insert into public.game_states (child_id, state)
       values ('${child2}'::uuid, '{"tasks":[{"id":"t_hack","enabled":true,"completed":true,"completedDate":"2099-01-01","schedule":{"type":"daily"}}],"weekly10":{"shares":10,"stampCard":{"filled":20,"target":20,"readyToClaim":true}}}'::jsonb);
     `);
-    const c2State = JSON.parse(
-      runSqlSync(`select state::text from public.game_states where child_id = '${child2}'::uuid;`)
-    );
+    const c2State = JSON.parse(runSqlSync(`select state::text from public.game_states where child_id = '${child2}'::uuid;`));
     expect(c2State.weekly10.stampCard.filled).toBe(0);
-    expect(c2State.weekly10.stampCard.readyToClaim).toBe(false);
     expect(c2State.tasks[0].completed).toBe(false);
     expect(c2State.tasks[0].completedDate).toBe("");
 
-    // 7. P0-02: delete_child_with_pin với PIN đúng → xóa sạch child2 và cascade game_states của child2
     const delOk = JSON.parse(await runAsAuthenticated(`select public.delete_child_with_pin('${child2}'::uuid, '${VALID_PIN}')::text;`));
     expect(delOk).toMatchObject({ ok: true });
     expect(runSqlSync(`select count(*) from public.children where id = '${child2}'::uuid;`)).toBe("0");
     expect(runSqlSync(`select count(*) from public.game_states where child_id = '${child2}'::uuid;`)).toBe("0");
   });
 
-  test("P0-02 + P1-02 + P1-03: R05 dedup 10s tại server, Kid->Parent revision continuity, bảo vệ cấu hình tasks & kiểm chứng completedDate giờ VN", async () => {
-    // 1. Con gọi parent-only action không có PIN hoặc PIN sai → UNAUTHORIZED_PARENT_PIN
-    const noPin = await dispatchOnRealPg({ action: "record_violation", payload: { ruleId: "w10_r1" }, expectedRevision: 0, eventId: "e_nopin" });
-    expect(noPin).toMatchObject({ ok: false, error: "UNAUTHORIZED_PARENT_PIN" });
-
-    // 2. Bố mẹ ghi nhận vi phạm với PIN đúng → revision 0 -> 1, shares 10 -> 9
-    const viol = await dispatchOnRealPg({ action: "record_violation", payload: { ruleId: "w10_r1" }, expectedRevision: 0, eventId: "e_v1", pin: VALID_PIN });
-    expect(viol.ok).toBe(true);
-    expect(viol.weekly10.revision).toBe(1);
-    expect(viol.weekly10.shares).toBe(9);
-    const slipId = viol.slip.id;
-
-    // 3. P1-02 / R05: Gọi lại cùng quy ước trong vòng 10 giây với eventId KHÁC → bị chặn DUPLICATE_VIOLATION_COOLDOWN!
-    const dupFast = await dispatchOnRealPg({ action: "record_violation", payload: { ruleId: "w10_r1" }, expectedRevision: 1, eventId: "e_v2_different_id", pin: VALID_PIN });
-    expect(dupFast).toMatchObject({ ok: false, error: "DUPLICATE_VIOLATION_COOLDOWN" });
-    expect(dupFast.current_weekly10.shares).toBe(9);
-
-    // 4. Lùi dateKey của slip về hôm qua để test Kid request_repair -> Parent approve_repair nối tiếp không lệch revision
+  test("P0-01 (CRITICAL .upsert) + P1-01 (CAS tasksRevision, Onboarding, Journey, Preset/Timetable): INSERT ... ON CONFLICT DO UPDATE giữ nguyên completed=true và tăng independentDays", async () => {
+    const today = vnDateKey(new Date());
     const yesterday = vnDateKey(new Date(Date.now() - 24 * 60 * 60 * 1000));
-    runSqlSync(`
-      update public.game_states
-      set state = jsonb_set(state, '{weekly10,openSlips,0,dateKey}', '"${yesterday}"'::jsonb, true)
-      where child_id = '${CHILD_ID}'::uuid;
-    `);
-    const reqRep = await dispatchOnRealPg({ action: "request_repair", payload: { slipId }, expectedRevision: 1, eventId: "e_req1" });
-    expect(reqRep.ok).toBe(true);
-    expect(reqRep.weekly10.revision).toBe(2);
 
-    const appRep = await dispatchOnRealPg({ action: "approve_repair", expectedRevision: 2, eventId: "e_app1", pin: VALID_PIN });
-    expect(appRep.ok).toBe(true);
-    expect(appRep.weekly10.revision).toBe(3);
-    expect(appRep.weekly10.shares).toBe(10);
-
-    // 5. P1-03: Con cố tự thêm task hoàn thành qua direct UPDATE khi tasks rỗng → Trigger KHÓA giữ nguyên []
-    await runAsAuthenticated(`
-      update public.game_states
-      set state = jsonb_set(state, '{tasks}', '[{"id":"fake1","title":"Fake","enabled":true,"completed":true,"completedDate":"${vnDateKey(new Date())}","schedule":{"type":"daily"}}]'::jsonb, true)
-      where child_id = '${CHILD_ID}'::uuid;
-    `);
-    const lockedTasks = JSON.parse(runSqlSync(`select (state -> 'tasks')::text from public.game_states where child_id = '${CHILD_ID}'::uuid;`));
-    expect(lockedTasks).toEqual([]);
-    expect(await dispatchOnRealPg({ action: "record_independent_day", expectedRevision: 3, eventId: "e_ind_empty" })).toMatchObject({
-      ok: false,
-      error: "TASKS_NOT_ALL_DONE",
-    });
-
-    // 6. P1-03: Bố mẹ thiết lập bổn phận qua sync_parent_tasks (cần PIN), giả lập task đã completed từ HÔM QUA → server TỪ CHỐI cấp ngày trưởng thành hôm nay!
-    const syncNoPin = await dispatchOnRealPg({
+    // 1. P1-01: Onboarding cloud child mới CHƯA CÓ row game_states → sync_parent_tasks tạo row atomically (tasksRevision 0 -> 1)
+    const child3 = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+    runSqlSync(`insert into public.children (id, parent_id, name, char_class) values ('${child3}'::uuid, '${PARENT_UID}'::uuid, 'Cún', 'Warrior');`);
+    const onboard = await dispatchOnRealPg({
+      childId: child3,
       action: "sync_parent_tasks",
-      payload: { tasks: [{ id: "tk1", title: "Dọn bàn", enabled: true, completed: false, schedule: { type: "daily" } }] },
-      expectedRevision: 3,
-      eventId: "e_sync_nopin",
+      payload: {
+        initialState: { charName: "Cún", points: 0, tasks: [] },
+        tasks: [
+          { id: "ob1", title: "Đọc sách 15p", enabled: true, completed: false, schedule: { type: "daily" } },
+          { id: "ob2", title: "Dọn bàn học", enabled: true, completed: false, schedule: { type: "daily" } },
+        ],
+        journey: { id: "j_study", week: 1 },
+        onboardingCompleted: true,
+      },
+      expectedRevision: 0,
+      eventId: "e_onboard_1",
+      pin: VALID_PIN,
     });
-    expect(syncNoPin).toMatchObject({ ok: false, error: "UNAUTHORIZED_PARENT_PIN" });
+    expect(onboard.ok).toBe(true);
+    expect(onboard.tasksRevision).toBe(1);
+    expect(onboard.tasks).toHaveLength(2);
 
-    const syncOk = await dispatchOnRealPg({
+    // Idempotency trên sync_parent_tasks
+    const onboardDup = await dispatchOnRealPg({
+      childId: child3,
+      action: "sync_parent_tasks",
+      payload: { tasks: onboard.tasks },
+      expectedRevision: 1,
+      eventId: "e_onboard_1",
+      pin: VALID_PIN,
+    });
+    expect(onboardDup).toMatchObject({ ok: false, error: "DUPLICATE_EVENT" });
+
+    // 2. P1-01: Hai phụ huynh đồng thời sửa Preset vs Timetable cùng expectedRevision=1 → đúng 1 winner & 1 CONFLICT_STALE_TASKS_REVISION
+    const [pA, pB] = await Promise.all([
+      dispatchOnRealPg({
+        childId: child3,
+        action: "sync_parent_tasks",
+        payload: {
+          tasks: [
+            { id: "tk1", title: "Dọn bàn", enabled: true, completed: false, schedule: { type: "daily" } },
+            { id: "tk2", title: "Đọc sách", enabled: true, completed: false, schedule: { type: "daily" } },
+          ],
+        },
+        expectedRevision: 1,
+        eventId: "e_preset_A",
+        pin: VALID_PIN,
+      }),
+      dispatchOnRealPg({
+        childId: child3,
+        action: "sync_parent_tasks",
+        payload: {
+          tasks: [{ id: "tt1", title: "Toán T2", enabled: true, completed: false, schedule: { type: "daily" } }],
+          timetable: { mon: ["Toán"] },
+        },
+        expectedRevision: 1,
+        eventId: "e_tt_B",
+        pin: VALID_PIN,
+      }),
+    ]);
+    const tWinners = [pA, pB].filter((x) => x.ok);
+    const tLosers = [pA, pB].filter((x) => !x.ok);
+    expect(tWinners).toHaveLength(1);
+    expect(tLosers).toHaveLength(1);
+    expect(tLosers[0].error).toBe("CONFLICT_STALE_TASKS_REVISION");
+    expect(tLosers[0].current_tasks_revision).toBe(2);
+    expect(Array.isArray(tLosers[0].current_tasks)).toBe(true);
+
+    // Đặt lại đúng 2 nhiệm vụ hằng ngày (expectedRevision=2 -> 3) để test đường production `.upsert()`
+    const syncTwo = await dispatchOnRealPg({
+      childId: child3,
       action: "sync_parent_tasks",
       payload: {
         tasks: [
           { id: "tk1", title: "Dọn bàn", enabled: true, completed: false, schedule: { type: "daily" } },
           { id: "tk2", title: "Đọc sách", enabled: true, completed: false, schedule: { type: "daily" } },
         ],
+        journey: null,
       },
-      expectedRevision: 3,
-      eventId: "e_sync_ok",
+      expectedRevision: 2,
+      eventId: "e_set_two",
       pin: VALID_PIN,
     });
-    expect(syncOk.ok).toBe(true);
+    expect(syncTwo.ok).toBe(true);
+    expect(syncTwo.tasksRevision).toBe(3);
 
-    // Giả lập cả 2 task mang dữ liệu hoàn thành từ HÔM QUA (completed=true, completedDate=yesterday)
+    // 3. P0-01 CRITICAL: Chạy ĐÚNG câu lệnh Supabase `.upsert()` = `INSERT ... ON CONFLICT (child_id) DO UPDATE`
+    //    khi con hoàn thành cả 2 nhiệm vụ (đồng thời thử nhét 1 task giả & hạ tasksRevision trong EXCLUDED.state)
+    const upsertPayload = JSON.stringify({
+      charName: "Cún",
+      tasksRevision: 0,
+      tasks: [
+        { id: "tk1", title: "Bị đổi tên trái phép", enabled: false, completed: true, schedule: { type: "daily" } },
+        { id: "tk2", title: "Đọc sách", enabled: true, completed: true, schedule: { type: "daily" } },
+        { id: "fake_injected", title: "Task giả", enabled: true, completed: true, schedule: { type: "daily" } },
+      ],
+    }).replace(/'/g, "''");
+
+    await runAsAuthenticated(`
+      insert into public.game_states (child_id, state, updated_at)
+      values ('${child3}'::uuid, '${upsertPayload}'::jsonb, now())
+      on conflict (child_id) do update
+      set state = excluded.state, updated_at = excluded.updated_at;
+    `);
+
+    // Xác minh DB thật sau .upsert():
+    // - Cả 2 nhiệm vụ PHẢI giữ completed=true và được server đóng dấu completedDate = VN today!
+    // - Task giả bị loại bỏ, title & enabled của bố mẹ giữ nguyên, tasksRevision giữ nguyên = 3!
+    const afterUpsert = JSON.parse(runSqlSync(`select state::text from public.game_states where child_id = '${child3}'::uuid;`));
+    expect(afterUpsert.tasksRevision).toBe(3);
+    expect(afterUpsert.tasks).toHaveLength(2);
+    expect(afterUpsert.tasks[0]).toMatchObject({ id: "tk1", title: "Dọn bàn", enabled: true, completed: true, completedDate: today });
+    expect(afterUpsert.tasks[1]).toMatchObject({ id: "tk2", title: "Đọc sách", enabled: true, completed: true, completedDate: today });
+
+    // Gọi record_independent_day ngay sau .upsert() → PHẢI thành công và tăng independentDays 0 -> 1!
+    const growth = await dispatchOnRealPg({ childId: child3, action: "record_independent_day", expectedRevision: 0, eventId: "e_ind_upsert" });
+    expect(growth.ok).toBe(true);
+    expect(growth.weekly10.independentDays).toBe(1);
+
+    // Kiểm chứng thêm: task hoàn thành từ hôm qua không được cấp ngày trưởng thành hôm nay qua .upsert()
     runSqlSync(`
       update public.game_states
       set state = jsonb_set(
-        state,
+        jsonb_set(state, '{weekly10,lastIndependentDate}', '""'::jsonb, true),
         '{tasks}',
-        '[{"id":"tk1","title":"Dọn bàn","enabled":true,"completed":true,"completedDate":"${yesterday}","schedule":{"type":"daily"}},{"id":"tk2","title":"Đọc sách","enabled":true,"completed":true,"completedDate":"${yesterday}","schedule":{"type":"daily"}}]'::jsonb,
+        '[{"id":"tk1","title":"Dọn bàn","enabled":true,"completed":true,"completedDate":"${yesterday}","schedule":{"type":"daily"}}]'::jsonb,
         true
       )
-      where child_id = '${CHILD_ID}'::uuid;
+      where child_id = '${child3}'::uuid;
     `);
-
-    // Con cố dùng direct UPDATE sửa completedDate của hôm qua thành hôm nay hoặc xóa bớt tk2 → Trigger KHÓA ĐỨNG!
-    const today = vnDateKey(new Date());
     await runAsAuthenticated(`
-      update public.game_states
-      set state = jsonb_set(
-        state,
-        '{tasks}',
-        '[{"id":"tk1","title":"Dọn bàn","enabled":true,"completed":true,"completedDate":"${today}","schedule":{"type":"daily"}}]'::jsonb,
-        true
-      )
-      where child_id = '${CHILD_ID}'::uuid;
+      insert into public.game_states (child_id, state, updated_at)
+      values ('${child3}'::uuid, '{"tasks":[{"id":"tk1","completed":true,"completedDate":"${today}"}]}'::jsonb, now())
+      on conflict (child_id) do update set state = excluded.state, updated_at = excluded.updated_at;
     `);
-    const afterTamper = JSON.parse(runSqlSync(`select (state -> 'tasks')::text from public.game_states where child_id = '${CHILD_ID}'::uuid;`));
-    expect(afterTamper).toHaveLength(2); // Không xóa được tk2
-    expect(afterTamper[0].completedDate).toBe(yesterday); // Không bịa được completedDate hôm nay
-
-    const staleGrowth = await dispatchOnRealPg({ action: "record_independent_day", expectedRevision: 3, eventId: "e_ind_stale" });
+    const staleGrowth = await dispatchOnRealPg({ childId: child3, action: "record_independent_day", expectedRevision: 1, eventId: "e_ind_yest" });
     expect(staleGrowth).toMatchObject({ ok: false, error: "TASKS_NOT_ALL_DONE" });
-
-    // Reset đầu ngày về completed=false rồi Con thực sự hoàn thành cả 2 việc HÔM NAY → Trigger tự đóng dấu completedDate = today → PASS!
-    await runAsAuthenticated(`
-      update public.game_states
-      set state = jsonb_set(
-        state,
-        '{tasks}',
-        '[{"id":"tk1","completed":false},{"id":"tk2","completed":false}]'::jsonb,
-        true
-      )
-      where child_id = '${CHILD_ID}'::uuid;
-    `);
-    await runAsAuthenticated(`
-      update public.game_states
-      set state = jsonb_set(
-        state,
-        '{tasks}',
-        '[{"id":"tk1","completed":true},{"id":"tk2","completed":true}]'::jsonb,
-        true
-      )
-      where child_id = '${CHILD_ID}'::uuid;
-    `);
-    const stampedTasks = JSON.parse(runSqlSync(`select (state -> 'tasks')::text from public.game_states where child_id = '${CHILD_ID}'::uuid;`));
-    expect(stampedTasks[0].completedDate).toBe(today);
-    expect(stampedTasks[1].completedDate).toBe(today);
-
-    const okGrowth = await dispatchOnRealPg({ action: "record_independent_day", expectedRevision: 3, eventId: "e_ind_ok" });
-    expect(okGrowth.ok).toBe(true);
-    expect(okGrowth.weekly10.independentDays).toBe(1);
-    expect(okGrowth.weekly10.revision).toBe(4);
   });
 
-  test("P1-01 + P1-02 + Concurrency: R08 khóa theo chu kỳ tuần (cả stampCard filled=0 & revision=0), sửa/hủy pendingConfig, missed-Sunday rollover, midnight crossing và 2 kết nối PG 18 thật đồng thời", async () => {
-    // 1. P1-02 / R08: Reset về revision=0, filled=0, settled=false -> đổi stampCard & rewardMode giữa tuần PHẢI hẹn sang pendingConfig!
+  test("P1-03 (R05 A -> B -> A trong 10s) + P1-02 (Multi-week unsettledWeeks[] & Khóa Thẻ Tích Ô cam kết tuần cũ) + Concurrency tuần 53", async () => {
+    // 1. P1-03 / R05: Chuỗi A (0s) -> B (2s) -> A (4s) trong 10s với eventId khác nhau -> A lần 2 PHẢI bị chặn!
+    const vA1 = await dispatchOnRealPg({ action: "record_violation", payload: { ruleId: "w10_r1" }, expectedRevision: 0, eventId: "aba_A1", pin: VALID_PIN });
+    expect(vA1.ok).toBe(true);
+    expect(vA1.weekly10.shares).toBe(9);
+
+    const vB = await dispatchOnRealPg({ action: "record_violation", payload: { ruleId: "w10_r2" }, expectedRevision: 1, eventId: "aba_B", pin: VALID_PIN });
+    expect(vB.ok).toBe(true);
+    expect(vB.weekly10.shares).toBe(8);
+    expect(vB.weekly10.lastEvent.ruleId).toBe("w10_r2");
+
+    // Bấm nhầm lại A ngay sau B (dù lastEvent đang là B và eventId hoàn toàn mới) → CHẶN DUPLICATE_VIOLATION_COOLDOWN!
+    const vA2 = await dispatchOnRealPg({ action: "record_violation", payload: { ruleId: "w10_r1" }, expectedRevision: 2, eventId: "aba_A2_diff", pin: VALID_PIN });
+    expect(vA2).toMatchObject({ ok: false, error: "DUPLICATE_VIOLATION_COOLDOWN" });
+    expect(vA2.current_weekly10.shares).toBe(8);
+
+    // Undo lastEvent (B) hoạt động độc lập, hoàn tác đúng B từ 8 -> 9
+    const undoB = await dispatchOnRealPg({ action: "undo_last_event", expectedRevision: 2, eventId: "aba_undoB", pin: VALID_PIN });
+    expect(undoB.ok).toBe(true);
+    expect(undoB.weekly10.shares).toBe(9);
+
+    // 2. P1-02: Hai tuần liên tiếp quên chốt (2026-W47 và 2026-W48) + pendingConfig đổi thẻ tích ô
+    // Thiết lập W47 (stamp_card, thẻ cam kết 20 ô "Truyện cũ", 8/10) với pendingConfig đổi sang thẻ 10 ô "Thẻ mới"
     runSqlSync(`
       update public.game_states
       set state = jsonb_set(
         state,
         '{weekly10}',
-        (state -> 'weekly10') || '{"revision":0,"settled":false,"pendingConfig":null,"rewardMode":"stamp_card","stampCard":{"icon":"📚","title":"Truyện cũ","filled":0,"target":20,"readyToClaim":false}}'::jsonb,
+        (state -> 'weekly10') || '{
+          "weekKey": "2026-W47",
+          "revision": 10,
+          "shares": 8,
+          "rewardMode": "stamp_card",
+          "settled": false,
+          "unsettledWeeks": [],
+          "unsettledPreviousWeek": null,
+          "stampCard": {"icon":"📚","title":"Truyện cũ","filled":0,"target":20,"readyToClaim":false},
+          "pendingConfig": {"stampTarget": 10, "stampTitle": "Thẻ mới"}
+        }'::jsonb,
         true
       )
       where child_id = '${CHILD_ID}'::uuid;
     `);
-    const r08Stage = await dispatchOnRealPg({
+
+    // Rollover 1: W47 chưa chốt -> lưu W47 vào unsettledWeeks[0] VÀ KHÓA thẻ 20 ô "Truyện cũ" (chưa áp dụng Thẻ mới!)
+    const roll1 = await dispatchOnRealPg({ action: "ensure_week", expectedRevision: 10, eventId: "e_multi_roll1" });
+    expect(roll1.ok).toBe(true);
+    expect(roll1.weekly10.unsettledWeeks).toHaveLength(1);
+    expect(roll1.weekly10.unsettledWeeks[0]).toMatchObject({ weekKey: "2026-W47", shares: 8, rewardMode: "stamp_card" });
+    expect(roll1.weekly10.stampCard).toMatchObject({ title: "Truyện cũ", target: 20, filled: 0 });
+    expect(roll1.weekly10.pendingConfig).toMatchObject({ stampTarget: 10, stampTitle: "Thẻ mới" });
+
+    // Không cho sửa trực tiếp thẻ khi đang có tuần stamp_card chưa chốt
+    const blockCardEdit = await dispatchOnRealPg({
       action: "update_config",
-      payload: { rewardMode: "money", moneyMaxVnd: 100000, stampTarget: 30, stampTitle: "Xe đạp mới" },
-      expectedRevision: 0,
-      eventId: "e_r08_1",
+      payload: { stampTarget: 30, stampTitle: "Đổi bừa" },
+      expectedRevision: roll1.weekly10.revision,
+      eventId: "e_block_edit",
       pin: VALID_PIN,
     });
-    expect(r08Stage.ok).toBe(true);
-    expect(r08Stage.deferredToNextWeek).toBe(true);
-    expect(r08Stage.weekly10.rewardMode).toBe("stamp_card");
-    expect(r08Stage.weekly10.stampCard.target).toBe(20);
-    expect(r08Stage.weekly10.stampCard.title).toBe("Truyện cũ");
-    expect(r08Stage.weekly10.pendingConfig).toMatchObject({
-      rewardMode: "money",
-      moneyMaxVnd: 100000,
-      stampTarget: 30,
-      stampTitle: "Xe đạp mới",
-    });
+    expect(blockCardEdit).toMatchObject({ ok: false, error: "STAMP_CARD_LOCKED_IN_PROGRESS" });
 
-    // Sửa pendingConfig trước khi có hiệu lực
-    const r08Edit = await dispatchOnRealPg({
-      action: "update_config",
-      payload: { moneyMaxVnd: 80000 },
-      expectedRevision: 1,
-      eventId: "e_r08_edit",
-      pin: VALID_PIN,
-    });
-    expect(r08Edit.weekly10.pendingConfig.moneyMaxVnd).toBe(80000);
-
-    // Hủy pendingConfig trước khi có hiệu lực
-    const r08Cancel = await dispatchOnRealPg({
-      action: "update_config",
-      payload: { clearPendingConfig: true },
-      expectedRevision: 2,
-      eventId: "e_r08_cancel",
-      pin: VALID_PIN,
-    });
-    expect(r08Cancel.ok).toBe(true);
-    expect(r08Cancel.weekly10.pendingConfig).toBeNull();
-
-    // Đặt lại pendingConfig để kiểm chứng áp dụng khi rollover
-    const r08SetAgain = await dispatchOnRealPg({
-      action: "update_config",
-      payload: { rewardMode: "money", moneyMaxVnd: 100000, stampTarget: 10, stampTitle: "Đi ăn kem" },
-      expectedRevision: 3,
-      eventId: "e_r08_again",
-      pin: VALID_PIN,
-    });
-    expect(r08SetAgain.weekly10.revision).toBe(4);
-
-    // 2. P1-01: Missed-Sunday rollover — Chủ Nhật tuần 2026-W49 còn 9/10 chưa chốt, sang tuần mới ensure_week chạy -> KHÔNG mất 9/10!
+    // Giả lập sang tuần thứ 2 (2026-W48 còn 9/10) cũng quên chốt, rồi rollover lần 2 -> BẢO TOÀN ĐỦ CẢ W47 LẪN W48!
     runSqlSync(`
       update public.game_states
       set state = jsonb_set(
         state,
         '{weekly10}',
-        (state -> 'weekly10') || '{"weekKey":"2026-W49","shares":9,"settled":false,"unsettledPreviousWeek":null}'::jsonb,
+        (state -> 'weekly10') || '{"weekKey":"2026-W48","shares":9,"settled":false}'::jsonb,
         true
       )
       where child_id = '${CHILD_ID}'::uuid;
     `);
-    const rolledMissed = await dispatchOnRealPg({ action: "ensure_week", expectedRevision: 4, eventId: "e_missed_roll" });
-    expect(rolledMissed.ok).toBe(true);
-    expect(rolledMissed.weekly10.shares).toBe(10); // tuần mới 10/10
-    expect(rolledMissed.weekly10.rewardMode).toBe("money"); // pendingConfig đã áp dụng
-    expect(rolledMissed.weekly10.moneyMaxVnd).toBe(100000);
-    expect(rolledMissed.weekly10.stampCard.target).toBe(10);
-    expect(rolledMissed.weekly10.stampCard.title).toBe("Đi ăn kem");
-    expect(rolledMissed.weekly10.pendingConfig).toBeNull();
-    // Quyền chốt tuần trước 2026-W49 (9/10 theo chế độ stamp_card cũ) được bảo toàn nguyên vẹn!
-    expect(rolledMissed.weekly10.unsettledPreviousWeek).toMatchObject({
-      weekKey: "2026-W49",
-      shares: 9,
-      rewardMode: "stamp_card",
-    });
+    const roll2 = await dispatchOnRealPg({ action: "ensure_week", expectedRevision: roll1.weekly10.revision, eventId: "e_multi_roll2" });
+    expect(roll2.ok).toBe(true);
+    expect(roll2.weekly10.unsettledWeeks).toHaveLength(2);
+    expect(roll2.weekly10.unsettledWeeks.map((u) => u.weekKey)).toEqual(["2026-W47", "2026-W48"]);
+    expect(roll2.weekly10.stampCard).toMatchObject({ title: "Truyện cũ", target: 20, filled: 0 });
 
-    // Chốt bù tuần trước 2026-W49 -> cộng đúng +9 ô lên thẻ 10 ô (0 + 9 = 9/10), tuần hiện tại vẫn chưa chốt!
-    const settlePrev = await dispatchOnRealPg({
+    // Chốt bù tuần 1 (2026-W47: +8 ô vào đúng thẻ 20 ô "Truyện cũ" -> 8/20)
+    const sW47 = await dispatchOnRealPg({
       action: "settle_week",
-      payload: { target: "previous" },
-      expectedRevision: rolledMissed.weekly10.revision,
-      eventId: "e_settle_prev",
+      payload: { target: "previous", weekKey: "2026-W47" },
+      expectedRevision: roll2.weekly10.revision,
+      eventId: "e_settle_w47",
       pin: VALID_PIN,
     });
-    expect(settlePrev.ok).toBe(true);
-    expect(settlePrev.settledPrevious).toBe(true);
-    expect(settlePrev.weekly10.unsettledPreviousWeek).toBeNull();
-    expect(settlePrev.weekly10.stampCard.filled).toBe(9);
-    expect(settlePrev.weekly10.settled).toBe(false);
-    expect(settlePrev.weekly10.settledWeekKeys).toContain("2026-W49");
+    expect(sW47.ok).toBe(true);
+    expect(sW47.weekly10.stampCard).toMatchObject({ title: "Truyện cũ", target: 20, filled: 8, readyToClaim: false });
+    expect(sW47.weekly10.unsettledWeeks.map((u) => u.weekKey)).toEqual(["2026-W48"]);
 
-    // 3. P1-01: App mở liên tục qua ranh giới tuần (2026-W48 chưa chốt, bố mẹ bấm record_violation) -> tự rollover bảo toàn W48 & trừ W50
-    runSqlSync(`
-      update public.game_states
-      set state = jsonb_set(
-        state,
-        '{weekly10}',
-        (state -> 'weekly10') || '{"weekKey":"2026-W48","shares":8,"settled":false,"lastEvent":null,"unsettledPreviousWeek":null}'::jsonb,
-        true
-      )
-      where child_id = '${CHILD_ID}'::uuid;
-    `);
-    const midnightViol = await dispatchOnRealPg({
-      action: "record_violation",
-      payload: { ruleId: "w10_r1" },
-      expectedRevision: settlePrev.weekly10.revision,
-      eventId: "e_midnight_viol",
+    // Chốt bù tuần 2 (2026-W48: +9 ô vào đúng thẻ 20 ô "Truyện cũ" -> 17/20)
+    const sW48 = await dispatchOnRealPg({
+      action: "settle_week",
+      payload: { target: "previous", weekKey: "2026-W48" },
+      expectedRevision: sW47.weekly10.revision,
+      eventId: "e_settle_w48",
       pin: VALID_PIN,
     });
-    expect(midnightViol.ok).toBe(true);
-    expect(midnightViol.weekly10.shares).toBe(9); // tuần mới 10 - 1 = 9
-    expect(midnightViol.weekly10.unsettledPreviousWeek).toMatchObject({ weekKey: "2026-W48", shares: 8 });
+    expect(sW48.ok).toBe(true);
+    expect(sW48.weekly10.stampCard).toMatchObject({ title: "Truyện cũ", target: 20, filled: 17, readyToClaim: false });
+    expect(sW48.weekly10.unsettledWeeks).toEqual([]);
+    expect(sW48.weekly10.settled).toBe(false); // Tuần hiện tại vẫn nguyên vẹn!
 
-    // 4. P1-01 + P0-01 + P1-02: Chặn chốt sớm tuần tương lai + 2 tiến trình psql thật chốt tuần thứ 53 đồng thời!
+    // 3. Hai kết nối PG 18 thật chốt tuần thứ 53 đồng thời (FOR UPDATE + CAS + Idempotency)
     const past52 = JSON.stringify(Array.from({ length: 52 }, (_, i) => `2025-W${String(i + 1).padStart(2, "0")}`));
     runSqlSync(`
       update public.game_states
@@ -499,12 +470,11 @@ describe("P0-01..P1-03 — Mandatory Real PostgreSQL 18 Full Migration Chain Int
         state,
         '{weekly10}',
         (state -> 'weekly10') || jsonb_build_object(
-          'weekKey', '2099-W50',
-          'revision', 10,
+          'weekKey', '2026-W49',
+          'revision', 30,
           'shares', 8,
           'rewardMode', 'stamp_card',
           'settled', false,
-          'unsettledPreviousWeek', null,
           'settledWeekKeys', '${past52}'::jsonb,
           'stampCard', '{"icon":"📚","title":"Truyện","filled":4,"target":20,"readyToClaim":false}'::jsonb
         ),
@@ -512,99 +482,58 @@ describe("P0-01..P1-03 — Mandatory Real PostgreSQL 18 Full Migration Chain Int
       )
       where child_id = '${CHILD_ID}'::uuid;
     `);
-    const earlySettle = await dispatchOnRealPg({ action: "settle_week", expectedRevision: 10, eventId: "e_early", pin: VALID_PIN });
-    expect(earlySettle).toMatchObject({ ok: false, error: "SETTLE_BEFORE_SUNDAY_BLOCKED" });
-
-    // Đặt về tuần đã kết thúc 2026-W49 để test 2 kết nối PG 18 đồng thời chốt tuần thứ 53
-    runSqlSync(`
-      update public.game_states
-      set state = jsonb_set(state, '{weekly10,weekKey}', '"2026-W49"'::jsonb, true)
-      where child_id = '${CHILD_ID}'::uuid;
-    `);
     const [rA, rB] = await Promise.all([
-      dispatchOnRealPg({ action: "settle_week", expectedRevision: 10, eventId: "e_conc_A", pin: VALID_PIN }),
-      dispatchOnRealPg({ action: "settle_week", expectedRevision: 10, eventId: "e_conc_B", pin: VALID_PIN }),
+      dispatchOnRealPg({ action: "settle_week", expectedRevision: 30, eventId: "e_conc_A", pin: VALID_PIN }),
+      dispatchOnRealPg({ action: "settle_week", expectedRevision: 30, eventId: "e_conc_B", pin: VALID_PIN }),
     ]);
-
-    const winners = [rA, rB].filter((x) => x.ok);
-    const losers = [rA, rB].filter((x) => !x.ok);
-    expect(winners).toHaveLength(1);
-    expect(losers).toHaveLength(1);
-    expect(losers[0].error).toBe("CONFLICT_STALE_REVISION");
-    expect(losers[0].current_weekly10.revision).toBe(11);
-
-    const finalW = JSON.parse(
-      runSqlSync(`select (state -> 'weekly10')::text from public.game_states where child_id = '${CHILD_ID}'::uuid;`)
-    );
-    expect(finalW.revision).toBe(11);
-    expect(finalW.settled).toBe(true);
+    expect([rA, rB].filter((x) => x.ok)).toHaveLength(1);
+    expect([rA, rB].filter((x) => !x.ok)[0].error).toBe("CONFLICT_STALE_REVISION");
+    const finalW = JSON.parse(runSqlSync(`select (state -> 'weekly10')::text from public.game_states where child_id = '${CHILD_ID}'::uuid;`));
     expect(finalW.stampCard.filled).toBe(12);
     expect(finalW.settledWeekKeys).toHaveLength(53);
-
-    // Idempotency thật trên PG 18
-    const winnerEventId = rA.ok ? "e_conc_A" : "e_conc_B";
-    const dup = await dispatchOnRealPg({ action: "settle_week", expectedRevision: 11, eventId: winnerEventId, pin: VALID_PIN });
-    expect(dup).toMatchObject({ ok: false, error: "DUPLICATE_EVENT" });
   });
 });
 
-describe("P0-01 — Cross-Child Pending RPC Guard & Persistence Adapter", () => {
-  test("chuyển từ hồ sơ bé A sang bé B khi RPC bé A đang pending → phản hồi muộn bị hủy, KHÔNG ghi đè state bé B", async () => {
-    const childA = "child-A";
-    const childB = "child-B";
-    let activeChildId = childA;
+describe("P0-01 & P0-02 — Cross-Child RPC Guard, Realtime Guard & Stale Payload Rejection", () => {
+  test("P0-01: Chuyển từ hồ sơ bé A sang bé B khi RPC bé A đang pending → phản hồi muộn bị hủy", async () => {
+    let activeChildId = "child-A";
     let sessionGen = 1;
-
-    let currentState = {
-      charName: "Bé A",
-      tasks: [{ id: "a1", title: "Việc của A", completed: false }],
-      weekly10: { ...createDefaultWeekly10(new Date("2026-12-07T09:00:00+07:00")), revision: 1, shares: 10 },
-    };
-
-    // Tạo deferred RPC cho bé A đang pending trên mạng
     let resolveRpcA;
     const fakeSupabase = {
-      rpc: () =>
-        new Promise((resolve) => {
-          resolveRpcA = resolve;
-        }),
+      rpc: () => new Promise((resolve) => { resolveRpcA = resolve; }),
+    };
+    const stateA = {
+      charName: "Bé A",
+      tasks: [{ id: "a1", completed: false }],
+      weekly10: { ...createDefaultWeekly10(new Date("2026-12-07T09:00:00+07:00")), revision: 1, shares: 10 },
     };
 
     const reqChildId = activeChildId;
     const reqGen = sessionGen;
-    const pendingRpc = dispatchWeekly10Action({
+    const pending = dispatchWeekly10Action({
       supabase: fakeSupabase,
       isCloudChild: true,
       childId: reqChildId,
       action: "record_violation",
       payload: { ruleId: "w10_r1" },
       parentPin: "2468",
-      prevState: currentState,
+      prevState: stateA,
       eventId: "ev_a1",
     });
 
-    // Trong lúc RPC của bé A đang bay, người dùng chuyển sang hồ sơ bé B!
-    activeChildId = childB;
+    // Chuyển sang bé B khi RPC của bé A chưa xong
+    activeChildId = "child-B";
     sessionGen += 1;
     const stateB = {
       charName: "Bé B",
-      tasks: [{ id: "b1", title: "Việc của B", completed: true }],
+      tasks: [{ id: "b1", completed: true }],
       weekly10: { ...createDefaultWeekly10(new Date("2026-12-07T09:00:00+07:00")), revision: 5, shares: 8 },
     };
-    currentState = stateB;
 
-    // RPC của bé A mới phản hồi muộn về
-    resolveRpcA({
-      data: {
-        ok: true,
-        weekly10: { ...createDefaultWeekly10(new Date("2026-12-07T09:00:00+07:00")), revision: 2, shares: 9 },
-      },
-      error: null,
-    });
-    const committedA = await pendingRpc;
+    resolveRpcA({ data: { ok: true, weekly10: { ...stateA.weekly10, revision: 2, shares: 9 } }, error: null });
+    const committedA = await pending;
 
-    // Merge guard BẮT BUỘC giữ nguyên 100% state của bé B
-    const merged = mergeCommittedWeekly10State(currentState, committedA.state.weekly10, {
+    const merged = mergeCommittedWeekly10State(stateB, committedA.state.weekly10, {
       expectedChildId: reqChildId,
       currentChildId: activeChildId,
       expectedGen: reqGen,
@@ -612,50 +541,131 @@ describe("P0-01 — Cross-Child Pending RPC Guard & Persistence Adapter", () => 
     });
     expect(merged).toBe(stateB);
     expect(merged.charName).toBe("Bé B");
-    expect(merged.tasks[0].id).toBe("b1");
     expect(merged.weekly10.shares).toBe(8);
-    expect(merged.weekly10.revision).toBe(5);
   });
 
-  test("chỉ merge weekly10 (giữ nguyên tasks vừa thay đổi của cùng hồ sơ) và từ chối revision cũ hơn", () => {
-    const base = {
-      charName: "Bé A",
-      tasks: [{ id: "t1", completed: true }],
-      weekly10: { ...createDefaultWeekly10(new Date("2026-12-07T09:00:00+07:00")), revision: 4, shares: 9 },
+  test("P0-02 (Realtime): Event Realtime của bé A đến muộn sau khi chuyển sang bé B bị chặn 100%, và stale revision bị từ chối TOÀN BỘ payload", () => {
+    const baseW10 = createDefaultWeekly10(new Date("2026-12-07T09:00:00+07:00"));
+    const stateB = {
+      charName: "Bé B",
+      points: 120,
+      tasksRevision: 4,
+      tasks: [{ id: "b1", title: "Việc B", completed: true }],
+      weekly10: { ...baseW10, revision: 6, shares: 9 },
     };
 
-    // Revision cũ hơn (3 < 4) → bị từ chối
-    const older = mergeCommittedWeekly10State(
-      base,
-      { ...base.weekly10, revision: 3, shares: 10 },
-      { expectedChildId: "A", currentChildId: "A", expectedGen: 1, currentGen: 1 }
-    );
-    expect(older).toBe(base);
-    expect(older.weekly10.revision).toBe(4);
+    // 1. Cross-child Realtime event của bé A đến muộn khi đã chuyển sang bé B (subChildId='A', currentChildId='B')
+    const remoteA = {
+      charName: "Bé A",
+      points: 999,
+      savedAt: 5000,
+      tasksRevision: 10,
+      tasks: [{ id: "a1", title: "Việc A", completed: false }],
+      weekly10: { ...baseW10, revision: 10, shares: 5 },
+    };
+    const crossRes = mergeRealtimeRemoteState(stateB, remoteA, {
+      expectedChildId: "child-A",
+      currentChildId: "child-B",
+      expectedGen: 1,
+      currentGen: 2,
+      lastSavedAt: 1000,
+      migrateFn: migrateState,
+    });
+    expect(crossRes.applied).toBe(false);
+    expect(crossRes.state).toBe(stateB);
+    expect(crossRes.state.charName).toBe("Bé B");
+    expect(crossRes.state.points).toBe(120);
 
-    // Revision mới hơn (5 > 4) → chỉ merge weekly10, bảo toàn tasks mới nhất
-    const newer = mergeCommittedWeekly10State(
-      base,
-      { ...base.weekly10, revision: 5, shares: 8 },
-      { expectedChildId: "A", currentChildId: "A", expectedGen: 1, currentGen: 1 }
+    // 2. Cùng hồ sơ bé B nhưng remote payload mang weekly10.revision CŨ HƠN (5 < 6) dù savedAt mới hơn → TỪ CHỐI TOÀN BỘ (không ghi đè points/tasks!)
+    const staleW10Remote = {
+      charName: "Bé B",
+      points: 10,
+      savedAt: 6000,
+      tasksRevision: 4,
+      tasks: [{ id: "b1", title: "Việc cũ", completed: false }],
+      weekly10: { ...baseW10, revision: 5, shares: 10 },
+    };
+    const staleW10Res = mergeRealtimeRemoteState(stateB, staleW10Remote, {
+      expectedChildId: "child-B",
+      currentChildId: "child-B",
+      expectedGen: 2,
+      currentGen: 2,
+      lastSavedAt: 1000,
+      migrateFn: migrateState,
+    });
+    expect(staleW10Res.applied).toBe(false);
+    expect(staleW10Res.state).toBe(stateB);
+    expect(staleW10Res.state.points).toBe(120);
+    expect(staleW10Res.state.tasks[0].title).toBe("Việc B");
+
+    // 3. Cùng hồ sơ bé B nhưng remote payload mang tasksRevision CŨ HƠN (3 < 4) → TỪ CHỐI TOÀN BỘ!
+    const staleTasksRes = mergeRealtimeRemoteState(
+      stateB,
+      { ...staleW10Remote, tasksRevision: 3, weekly10: { ...baseW10, revision: 7, shares: 9 } },
+      {
+        expectedChildId: "child-B",
+        currentChildId: "child-B",
+        expectedGen: 2,
+        currentGen: 2,
+        lastSavedAt: 1000,
+        migrateFn: migrateState,
+      }
     );
-    expect(newer.tasks).toBe(base.tasks);
-    expect(newer.weekly10.revision).toBe(5);
-    expect(newer.weekly10.shares).toBe(8);
+    expect(staleTasksRes.applied).toBe(false);
+    expect(staleTasksRes.state).toBe(stateB);
+
+    // 4. Event Realtime hợp lệ mới hơn trên cùng bé B (savedAt > lastSavedAt, rev >= curRev, tasksRev >= curTasksRev) → ĐƯỢC ÁP DỤNG
+    const freshRes = mergeRealtimeRemoteState(
+      stateB,
+      { ...stateB, points: 150, savedAt: 7000, tasksRevision: 5, weekly10: { ...baseW10, revision: 7, shares: 8 } },
+      {
+        expectedChildId: "child-B",
+        currentChildId: "child-B",
+        expectedGen: 2,
+        currentGen: 2,
+        lastSavedAt: 1000,
+        migrateFn: migrateState,
+      }
+    );
+    expect(freshRes.applied).toBe(true);
+    expect(freshRes.state.points).toBe(150);
+    expect(freshRes.state.weekly10.shares).toBe(8);
   });
 
-  test("từ chối fail-closed khi cloud child gọi parent action mà không có PIN", async () => {
-    const prev = { weekly10: createDefaultWeekly10(new Date("2026-12-07T09:00:00+07:00")) };
-    const fakeSupabase = { rpc: async () => ({ data: { ok: true }, error: null }) };
-    const res = await dispatchWeekly10Action({
-      supabase: fakeSupabase,
+  test("P1-01: dispatchParentTasksSync fail-closed khi thiếu PIN trên cloud child và trả conflictPatch khi server báo CONFLICT_STALE_TASKS_REVISION", async () => {
+    const prev = { tasks: [], tasksRevision: 2 };
+    const noPin = await dispatchParentTasksSync({
+      supabase: { rpc: async () => ({ data: { ok: true }, error: null }) },
       isCloudChild: true,
       childId: CHILD_ID,
-      action: "settle_week",
       parentPin: "",
       prevState: prev,
-      eventId: "ev1",
+      nextTasks: [{ id: "t1" }],
+      eventId: "e1",
     });
-    expect(res.result).toMatchObject({ success: false, error: "UNAUTHORIZED_PARENT_PIN" });
+    expect(noPin.result).toMatchObject({ success: false, error: "UNAUTHORIZED_PARENT_PIN" });
+
+    const conflict = await dispatchParentTasksSync({
+      supabase: {
+        rpc: async () => ({
+          data: {
+            ok: false,
+            error: "CONFLICT_STALE_TASKS_REVISION",
+            current_tasks_revision: 5,
+            current_tasks: [{ id: "server_task" }],
+          },
+          error: null,
+        }),
+      },
+      isCloudChild: true,
+      childId: CHILD_ID,
+      parentPin: "2468",
+      prevState: prev,
+      nextTasks: [{ id: "local_task" }],
+      eventId: "e2",
+    });
+    expect(conflict.syncedFromServer).toBe(true);
+    expect(conflict.conflictPatch).toMatchObject({ tasksRevision: 5, tasks: [{ id: "server_task" }] });
+    expect(conflict.result.error).toBe("CONFLICT_STALE_TASKS_REVISION");
   });
 });

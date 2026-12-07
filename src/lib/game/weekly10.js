@@ -61,12 +61,14 @@ export function createDefaultWeekly10(now = new Date()) {
     minutesMax: 50,
     stampCard: { ...DEFAULT_STAMP_CARD },
     pendingConfig: null,
+    unsettledWeeks: [],
     unsettledPreviousWeek: null,
     rules: DEFAULT_WEEKLY10_RULES.map((r) => ({ ...r })),
     openSlips: [],
     lastRecoveredDate: "",
     pendingRepair: null,
     lastEvent: null,
+    lastViolationAtByRule: {},
     settled: false,
     settledWeekKeys: [],
     processedEventIds: [],
@@ -154,28 +156,40 @@ export function normalizeWeekly10(raw, now = new Date()) {
     : [];
   const independentDays = Number.isInteger(raw.independentDays) && raw.independentDays >= 0 ? raw.independentDays : 0;
 
-  const unsettledPreviousWeek =
-    raw.unsettledPreviousWeek &&
-    typeof raw.unsettledPreviousWeek === "object" &&
-    typeof raw.unsettledPreviousWeek.weekKey === "string" &&
-    /^\d{4}-W\d{2}$/.test(raw.unsettledPreviousWeek.weekKey) &&
-    !settledWeekKeys.includes(raw.unsettledPreviousWeek.weekKey)
-      ? {
-          weekKey: raw.unsettledPreviousWeek.weekKey,
-          shares: clampInt(raw.unsettledPreviousWeek.shares, 0, WEEKLY10_MAX_SHARES, 0),
-          rewardMode: VALID_REWARD_MODES.includes(raw.unsettledPreviousWeek.rewardMode)
-            ? raw.unsettledPreviousWeek.rewardMode
-            : "stamp_card",
-          moneyMaxVnd:
-            Number.isInteger(raw.unsettledPreviousWeek.moneyMaxVnd) && raw.unsettledPreviousWeek.moneyMaxVnd >= 0
-              ? raw.unsettledPreviousWeek.moneyMaxVnd
-              : 50000,
-          minutesMax:
-            Number.isInteger(raw.unsettledPreviousWeek.minutesMax) && raw.unsettledPreviousWeek.minutesMax >= 0
-              ? raw.unsettledPreviousWeek.minutesMax
-              : 50,
-        }
-      : null;
+  const normalizeUnsettledItem = (u) => {
+    if (!u || typeof u !== "object" || typeof u.weekKey !== "string" || !/^\d{4}-W\d{2}$/.test(u.weekKey)) return null;
+    if (settledWeekKeys.includes(u.weekKey)) return null;
+    return {
+      weekKey: u.weekKey,
+      shares: clampInt(u.shares, 0, WEEKLY10_MAX_SHARES, 0),
+      rewardMode: VALID_REWARD_MODES.includes(u.rewardMode) ? u.rewardMode : "stamp_card",
+      moneyMaxVnd: Number.isInteger(u.moneyMaxVnd) && u.moneyMaxVnd >= 0 ? u.moneyMaxVnd : 50000,
+      minutesMax: Number.isInteger(u.minutesMax) && u.minutesMax >= 0 ? u.minutesMax : 50,
+    };
+  };
+
+  const unsettledSeen = new Set();
+  const unsettledWeeks = [];
+  for (const cand of [
+    ...(Array.isArray(raw.unsettledWeeks) ? raw.unsettledWeeks : []),
+    ...(raw.unsettledPreviousWeek ? [raw.unsettledPreviousWeek] : []),
+  ]) {
+    const norm = normalizeUnsettledItem(cand);
+    if (norm && !unsettledSeen.has(norm.weekKey)) {
+      unsettledSeen.add(norm.weekKey);
+      unsettledWeeks.push(norm);
+    }
+  }
+  const unsettledPreviousWeek = unsettledWeeks[0] || null;
+
+  const lastViolationAtByRule = {};
+  if (raw.lastViolationAtByRule && typeof raw.lastViolationAtByRule === "object" && !Array.isArray(raw.lastViolationAtByRule)) {
+    for (const [k, v] of Object.entries(raw.lastViolationAtByRule)) {
+      if (typeof k === "string" && Number.isFinite(Number(v)) && Number(v) > 0) {
+        lastViolationAtByRule[k] = Math.floor(Number(v));
+      }
+    }
+  }
 
   return {
     weekKey,
@@ -186,12 +200,14 @@ export function normalizeWeekly10(raw, now = new Date()) {
     minutesMax,
     stampCard,
     pendingConfig: raw.pendingConfig && typeof raw.pendingConfig === "object" ? { ...raw.pendingConfig } : null,
+    unsettledWeeks,
     unsettledPreviousWeek,
     rules: normalizeRules(raw.rules),
     openSlips,
     lastRecoveredDate: typeof raw.lastRecoveredDate === "string" ? raw.lastRecoveredDate : "",
     pendingRepair: raw.pendingRepair && typeof raw.pendingRepair === "object" ? { ...raw.pendingRepair } : null,
     lastEvent: raw.lastEvent && typeof raw.lastEvent === "object" ? { ...raw.lastEvent } : null,
+    lastViolationAtByRule,
     settled,
     settledWeekKeys,
     processedEventIds,
@@ -233,14 +249,25 @@ function requireParent(actor) {
   return actor === "parent";
 }
 
-function applyPendingConfig(w) {
+function hasUnsettledStampWeek(unsettledWeeks) {
+  return Array.isArray(unsettledWeeks) && unsettledWeeks.some((u) => (u?.rewardMode || "stamp_card") === "stamp_card");
+}
+
+function applyPendingConfig(w, unsettledWeeks = w.unsettledWeeks) {
   if (!w.pendingConfig) return w;
   const p = w.pendingConfig;
   const next = { ...w, pendingConfig: null, stampCard: { ...w.stampCard } };
   if (VALID_REWARD_MODES.includes(p.rewardMode)) next.rewardMode = p.rewardMode;
   if (Number.isInteger(p.moneyMaxVnd) && p.moneyMaxVnd >= 0) next.moneyMaxVnd = p.moneyMaxVnd;
   if (Number.isInteger(p.minutesMax) && p.minutesMax >= 0) next.minutesMax = p.minutesMax;
-  if (next.stampCard.filled === 0 && !next.stampCard.readyToClaim) {
+
+  if (hasUnsettledStampWeek(unsettledWeeks)) {
+    const kept = {};
+    if (p.stampTarget !== undefined) kept.stampTarget = p.stampTarget;
+    if (p.stampTitle !== undefined) kept.stampTitle = p.stampTitle;
+    if (p.stampIcon !== undefined) kept.stampIcon = p.stampIcon;
+    next.pendingConfig = Object.keys(kept).length > 0 ? kept : null;
+  } else if (next.stampCard.filled === 0 && !next.stampCard.readyToClaim) {
     if (VALID_STAMP_TARGETS.includes(p.stampTarget)) next.stampCard.target = p.stampTarget;
     if (typeof p.stampTitle === "string" && p.stampTitle.trim()) next.stampCard.title = p.stampTitle.trim().slice(0, 80);
     if (typeof p.stampIcon === "string" && p.stampIcon) next.stampCard.icon = p.stampIcon.slice(0, 8);
@@ -249,8 +276,8 @@ function applyPendingConfig(w) {
 }
 
 /**
- * Lazy-roll khi sang tuần mới (B02 + P1-01).
- * - Bảo toàn quyền chốt tuần trước chưa chốt (missed-Sunday) vào `unsettledPreviousWeek`.
+ * Lazy-roll khi sang tuần mới (B02 + P1-01 + P1-02).
+ * - Bảo toàn TẤT CẢ các tuần thực sự đã tham gia mà chưa chốt vào `unsettledWeeks[]`.
  * - KHÔNG cấp thưởng hồi tố cho các tuần trung gian vắng mặt; reset tuần mới về 10/10,
  *   giữ nguyên familiarized, stampCard & independentDays.
  */
@@ -259,35 +286,37 @@ export function ensureWeekly10Week(state, now = new Date()) {
   const currentWeek = vnWeekKey(now);
   if (w.weekKey >= currentWeek) return state;
 
-  let unsettledPreviousWeek = w.unsettledPreviousWeek;
-  if (!w.settled && !w.settledWeekKeys.includes(w.weekKey)) {
-    unsettledPreviousWeek = {
+  let unsettledWeeks = [...w.unsettledWeeks];
+  if (!w.settled && !w.settledWeekKeys.includes(w.weekKey) && !unsettledWeeks.some((u) => u.weekKey === w.weekKey)) {
+    unsettledWeeks.push({
       weekKey: w.weekKey,
       shares: w.shares,
       rewardMode: w.rewardMode,
       moneyMaxVnd: w.moneyMaxVnd,
       minutesMax: w.minutesMax,
-    };
+    });
   }
 
-  const withPending = applyPendingConfig(w);
+  const withPending = applyPendingConfig(w, unsettledWeeks);
   const nextW = {
     ...withPending,
     weekKey: currentWeek,
     revision: w.revision + 1,
     shares: WEEKLY10_MAX_SHARES,
-    unsettledPreviousWeek,
+    unsettledWeeks,
+    unsettledPreviousWeek: unsettledWeeks[0] || null,
     openSlips: [],
     lastRecoveredDate: "",
     pendingRepair: null,
     lastEvent: null,
+    lastViolationAtByRule: {},
     settled: withPending.settledWeekKeys.includes(currentWeek),
     logs: appendLog(w.logs, `${vnDateKey(now)}: Tuần mới ${currentWeek} bắt đầu (10/10 phần quà)`),
   };
   return { ...state, weekly10: nextW };
 }
 
-/** Bố mẹ ghi nhận vi phạm quy ước (R03 làm quen 1 lần · R05 dedup 10s + undo · R06 trừ -1 · B04 shares=0). */
+/** Bố mẹ ghi nhận vi phạm quy ước (R03 làm quen 1 lần · R05 dedup 10s per-rule + undo · R06 trừ -1 · B04 shares=0). */
 export function recordWeekly10Violation(state, { ruleId, actor, eventId } = {}, now = new Date()) {
   if (!requireParent(actor)) return { state, result: { success: false, error: "UNAUTHORIZED_ACTOR" } };
   const rolled = ensureWeekly10Week(state, now);
@@ -299,19 +328,13 @@ export function recordWeekly10Violation(state, { ruleId, actor, eventId } = {}, 
   if (!rule) return { state: rolled, result: { success: false, error: "RULE_NOT_FOUND" } };
 
   const nowMs = now instanceof Date ? now.getTime() : Number(now) || Date.now();
-  // P1-02 / R05: Chống ghi nhận trùng cùng quy ước trong 10 giây bất kể eventId khác nhau
-  if (
-    w.lastEvent &&
-    (w.lastEvent.type === "violation" || w.lastEvent.type === "familiarize") &&
-    w.lastEvent.ruleId === rule.id &&
-    w.lastEvent.weekKey === w.weekKey &&
-    Number.isFinite(w.lastEvent.atMs) &&
-    nowMs >= w.lastEvent.atMs &&
-    nowMs - w.lastEvent.atMs < 10000
-  ) {
+  // P1-03 / R05: Dedup 10 giây theo TỪNG ruleId tách biệt khỏi lastEvent (chặn chuỗi A -> B -> A trong 10s)
+  const prevRuleMs = Number(w.lastViolationAtByRule?.[rule.id] || 0);
+  if (prevRuleMs > 0 && nowMs >= prevRuleMs && nowMs - prevRuleMs < 10000) {
     return { state: rolled, result: { success: false, error: "DUPLICATE_VIOLATION_COOLDOWN" } };
   }
 
+  const nextLastByRule = { ...(w.lastViolationAtByRule || {}), [rule.id]: nowMs };
   const today = vnDateKey(now);
   const processedEventIds = recordEventId(w.processedEventIds, eventId);
 
@@ -323,6 +346,7 @@ export function recordWeekly10Violation(state, { ruleId, actor, eventId } = {}, 
       revision: w.revision + 1,
       rules: nextRules,
       lastEvent: { type: "familiarize", ruleId: rule.id, weekKey: w.weekKey, dateKey: today, atMs: nowMs },
+      lastViolationAtByRule: nextLastByRule,
       processedEventIds,
       logs: appendLog(w.logs, `${today}: Nhắc làm quen lần đầu "${rule.title}" (0 trừ)`),
     };
@@ -334,6 +358,7 @@ export function recordWeekly10Violation(state, { ruleId, actor, eventId } = {}, 
     const nextW = {
       ...w,
       revision: w.revision + 1,
+      lastViolationAtByRule: nextLastByRule,
       processedEventIds,
       logs: appendLog(w.logs, `${today}: Ghi nhận "${rule.title}" (đã 0/10, không trừ âm)`),
     };
@@ -358,6 +383,7 @@ export function recordWeekly10Violation(state, { ruleId, actor, eventId } = {}, 
     shares: nextShares,
     openSlips: [...w.openSlips, slip],
     lastEvent: { type: "violation", slipId, ruleId: rule.id, weekKey: w.weekKey, dateKey: today, atMs: nowMs },
+    lastViolationAtByRule: nextLastByRule,
     processedEventIds,
     logs: appendLog(w.logs, `${today}: Vi phạm "${rule.title}" (-1 phần → ${nextShares}/10)`),
   };
@@ -373,12 +399,16 @@ export function undoLastWeekly10Event(state, { actor } = {}, now = new Date()) {
   if (w.lastEvent.weekKey !== w.weekKey) return { state, result: { success: false, error: "STALE_UNDO" } };
 
   const ev = w.lastEvent;
+  const nextLastByRule = { ...(w.lastViolationAtByRule || {}) };
+  if (ev.ruleId) delete nextLastByRule[ev.ruleId];
+
   if (ev.type === "familiarize") {
     const nextW = {
       ...w,
       revision: w.revision + 1,
       rules: w.rules.map((r) => (r.id === ev.ruleId ? { ...r, familiarized: false } : r)),
       lastEvent: null,
+      lastViolationAtByRule: nextLastByRule,
       logs: appendLog(w.logs, `${vnDateKey(now)}: Hoàn tác nhắc làm quen nhầm`),
     };
     return { state: { ...state, weekly10: nextW }, result: { success: true, undone: "familiarize" } };
@@ -397,6 +427,7 @@ export function undoLastWeekly10Event(state, { actor } = {}, now = new Date()) {
       openSlips: nextSlips,
       pendingRepair: nextRepair,
       lastEvent: null,
+      lastViolationAtByRule: nextLastByRule,
       logs: appendLog(w.logs, `${vnDateKey(now)}: Hoàn tác vi phạm nhầm (+1 → ${nextShares}/10)`),
     };
     return { state: { ...state, weekly10: nextW }, result: { success: true, undone: "violation", shares: nextShares } };
@@ -498,20 +529,25 @@ export function settleWeekly10(state, { actor, eventId, target = "current", week
   if (isDuplicateEvent(w, eventId)) return { state, result: { success: false, error: "DUPLICATE_EVENT" } };
 
   const settlePrevious =
-    target === "previous" || (Boolean(w.unsettledPreviousWeek) && targetWeekKey === w.unsettledPreviousWeek.weekKey);
+    target === "previous" || (Boolean(targetWeekKey) && w.unsettledWeeks.some((u) => u.weekKey === targetWeekKey));
 
   let settleWeekKey = w.weekKey;
   let settleSource = w;
+  let remainingUnsettled = w.unsettledWeeks;
 
   if (settlePrevious) {
-    if (!w.unsettledPreviousWeek) {
+    const picked = targetWeekKey
+      ? w.unsettledWeeks.find((u) => u.weekKey === targetWeekKey)
+      : w.unsettledWeeks[0];
+    if (!picked) {
       return { state, result: { success: false, error: "NO_UNSETTLED_PREVIOUS_WEEK" } };
     }
-    settleWeekKey = w.unsettledPreviousWeek.weekKey;
+    settleWeekKey = picked.weekKey;
     if (w.settledWeekKeys.includes(settleWeekKey)) {
       return { state, result: { success: false, error: "WEEK_ALREADY_SETTLED" } };
     }
-    settleSource = w.unsettledPreviousWeek;
+    settleSource = picked;
+    remainingUnsettled = w.unsettledWeeks.filter((u) => u.weekKey !== settleWeekKey);
   } else {
     if (w.settled || w.settledWeekKeys.includes(w.weekKey)) {
       return { state, result: { success: false, error: "WEEK_ALREADY_SETTLED" } };
@@ -552,7 +588,8 @@ export function settleWeekly10(state, { actor, eventId, target = "current", week
     ? {
         ...w,
         revision: w.revision + 1,
-        unsettledPreviousWeek: null,
+        unsettledWeeks: remainingUnsettled,
+        unsettledPreviousWeek: remainingUnsettled[0] || null,
         settledWeekKeys: [...new Set([...w.settledWeekKeys, settleWeekKey])],
         stampCard: nextCard,
         processedEventIds: recordEventId(w.processedEventIds, eventId),
@@ -562,6 +599,8 @@ export function settleWeekly10(state, { actor, eventId, target = "current", week
         ...w,
         revision: w.revision + 1,
         settled: true,
+        unsettledWeeks: remainingUnsettled,
+        unsettledPreviousWeek: remainingUnsettled[0] || null,
         settledWeekKeys: [...new Set([...w.settledWeekKeys, settleWeekKey])],
         stampCard: nextCard,
         pendingRepair: null,
@@ -633,8 +672,8 @@ export function updateWeekly10Config(state, { actor, patch = {}, deferToNextWeek
   const hasCardChange =
     reqTarget !== w.stampCard.target || reqTitle !== w.stampCard.title || reqIcon !== w.stampCard.icon;
 
-  // P1-01: Bảo toàn cam kết Thẻ Tích Ô khi con đã tích >= 1 ô
-  const cardLocked = w.stampCard.filled > 0 || w.stampCard.readyToClaim;
+  // P1-01 + P1-02: Bảo toàn cam kết Thẻ Tích Ô khi con đã tích >= 1 ô HOẶC còn tuần stamp_card chưa chốt
+  const cardLocked = w.stampCard.filled > 0 || w.stampCard.readyToClaim || hasUnsettledStampWeek(w.unsettledWeeks);
   if (cardLocked && hasCardChange) {
     return { state, result: { success: false, error: "STAMP_CARD_LOCKED_IN_PROGRESS" } };
   }

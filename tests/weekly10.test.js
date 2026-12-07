@@ -212,6 +212,19 @@ describe("B04 — Violation, Familiarization (R03), Repair (R07) & Undo (R05)", 
     expect(r2.result.kind).toBe("deducted");
     expect(r2.state.weekly10.shares).toBe(9);
     expect(r2.state.weekly10.openSlips).toHaveLength(1);
+
+    // P1-03 (C4) / R05: Chuỗi A (0s) -> B (2s) -> A (4s) trong 10 giây vẫn bị chặn theo từng ruleId!
+    const ruleA = r2.state.weekly10.rules[0];
+    const ruleB = r2.state.weekly10.rules[1];
+    const t0 = new Date(MON.getTime() + 60000);
+    const stepA1 = recordWeekly10Violation(r2.state, { ruleId: ruleA.id, actor: "parent", eventId: "aba_1" }, t0);
+    expect(stepA1.result.success).toBe(true);
+    const stepB = recordWeekly10Violation(stepA1.state, { ruleId: ruleB.id, actor: "parent", eventId: "aba_2" }, new Date(t0.getTime() + 2000));
+    expect(stepB.result.success).toBe(true);
+    const stepA2 = recordWeekly10Violation(stepB.state, { ruleId: ruleA.id, actor: "parent", eventId: "aba_3" }, new Date(t0.getTime() + 4000));
+    expect(stepA2.result.success).toBe(false);
+    expect(stepA2.result.error).toBe("DUPLICATE_VIOLATION_COOLDOWN");
+    expect(stepA2.state.weekly10.shares).toBe(stepB.state.weekly10.shares);
   });
 
   test("Vi phạm khi shares=0 → không âm, không tạo quyền phục hồi", () => {
@@ -384,11 +397,14 @@ describe("B02 & B05 — Roll tuần vắng mặt, Growth (R10) & Corrupt Normali
     expect(canceled.result.success).toBe(true);
     expect(canceled.state.weekly10.pendingConfig).toBeNull();
 
-    // Đặt lại pendingConfig và kiểm chứng áp dụng trọn vẹn khi sang tuần sau
+    // Đặt lại pendingConfig trên tuần ĐÃ CHỐT và thẻ ở 0 ô để kiểm chứng áp dụng trọn vẹn khi sang tuần sau
+    const settledBeforeNext = settleWeekly10(canceled.state, { actor: "parent", eventId: "st_cfg" }, SUN).state;
+    settledBeforeNext.weekly10.stampCard.filled = 0;
+    settledBeforeNext.weekly10.stampCard.readyToClaim = false;
     const reScheduled = updateWeekly10Config(
-      canceled.state,
-      { actor: "parent", patch: { rewardMode: "money", moneyMaxVnd: 80000, stampTarget: 10, stampTitle: "Đi ăn kem" } },
-      WED
+      settledBeforeNext,
+      { actor: "parent", patch: { rewardMode: "money", moneyMaxVnd: 80000, stampTarget: 10, stampTitle: "Đi ăn kem" }, deferToNextWeek: true },
+      SUN
     ).state;
     const nextW = ensureWeekly10Week(reScheduled, NEXT_MON);
     expect(nextW.weekly10.rewardMode).toBe("money");

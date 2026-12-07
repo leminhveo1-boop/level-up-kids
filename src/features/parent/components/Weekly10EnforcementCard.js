@@ -105,8 +105,7 @@ export default function Weekly10EnforcementCard({ showFlash }) {
     if (!reportRpcError(r) && r?.success) showFlash(`Đã nhắc ${charName} hoàn thiện thêm rồi báo lại.`);
   };
 
-  const handleSettlePrevious = async () => {
-    const prev = weekly10.unsettledPreviousWeek;
+  const handleSettlePrevious = async (prev) => {
     if (!prev) return;
     const r = await settleWeekly10({ target: "previous", weekKey: prev.weekKey });
     if (reportRpcError(r) || !r?.success) return;
@@ -141,31 +140,38 @@ export default function Weekly10EnforcementCard({ showFlash }) {
     if (!reportRpcError(r) && r?.success) showFlash(`Đã mở tuần mới 10/10 phần quà cho ${charName}.`);
   };
 
+  const unsettledList =
+    Array.isArray(weekly10.unsettledWeeks) && weekly10.unsettledWeeks.length > 0
+      ? weekly10.unsettledWeeks
+      : weekly10.unsettledPreviousWeek
+      ? [weekly10.unsettledPreviousWeek]
+      : [];
+
   return (
     <div className="space-y-3">
-      {/* P1-01: Bảo toàn quyền chốt tuần trước nếu Chủ Nhật vừa rồi bố mẹ bận quên chốt */}
-      {weekly10.unsettledPreviousWeek && (
-        <div className="bg-white border border-forest/30 rounded-xl p-4 space-y-2.5 shadow-game-flat">
+      {/* P1-01 / P1-02: Bảo toàn quyền chốt TẤT CẢ các tuần trước đã tham gia chưa chốt */}
+      {unsettledList.map((prev) => (
+        <div key={prev.weekKey} className="bg-white border border-forest/30 rounded-xl p-4 space-y-2.5 shadow-game-flat">
           <div className="flex items-center justify-between gap-2">
             <h3 className="text-scale-sm font-bold text-forest-dark">
-              Tuần trước ({weekly10.unsettledPreviousWeek.weekKey}) chưa chốt sổ
+              Tuần {prev.weekKey} chưa chốt sổ
             </h3>
             <span className="text-scale-xs font-bold text-forest">
-              {weekly10.unsettledPreviousWeek.shares}/10
+              {prev.shares}/10
             </span>
           </div>
           <p className="text-scale-2xs text-gray-500">
-            Quyền lợi tuần trước của {charName} vẫn được giữ nguyên: <span className="font-bold text-forest-dark">{payoutLabel(weekly10.unsettledPreviousWeek)}</span>.
+            Quyền lợi tuần {prev.weekKey} của {charName} vẫn được giữ nguyên: <span className="font-bold text-forest-dark">{payoutLabel(prev)}</span>.
           </p>
           <button
             type="button"
-            onClick={handleSettlePrevious}
+            onClick={() => handleSettlePrevious(prev)}
             className="w-full min-h-tap bg-forest text-white text-scale-xs font-bold rounded-xl px-4 flex items-center justify-center gap-1.5 active:scale-[0.99] transition-transform"
           >
-            <Check size={16} /> Chốt bù tuần trước ({weekly10.unsettledPreviousWeek.shares}/10)
+            <Check size={16} /> Chốt bù tuần {prev.weekKey} ({prev.shares}/10)
           </button>
         </div>
-      )}
+      ))}
 
       {/* Thẻ quà đầy ô chờ bố mẹ trao */}
       {weekly10.stampCard?.readyToClaim && (

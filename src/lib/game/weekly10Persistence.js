@@ -1,13 +1,11 @@
 /**
- * Weekly 10 Server-Authoritative Persistence Adapter (P0-01 + P0-02 + P1-01 + P1-02).
+ * Weekly 10 & Parent Tasks Server-Authoritative Persistence Adapter.
  *
- * - Với cloud child: TẤT CẢ mutations weekly10 (cả Kid actions: ensure_week, request_repair,
- *   record_independent_day lẫn Parent actions: record_violation, undo_last_event,
- *   approve_repair, reject_repair, settle_week, claim_stamp_card, update_config)
- *   BẮT BUỘC đi qua server RPC `weekly10_dispatch(...)`.
- *   Server sở hữu 100% revision, đồng hồ VN (Asia/Ho_Chi_Minh), row lock FOR UPDATE,
- *   CAS expected_revision, eventId idempotency và verify_parent_pin().
- * - Với local/demo child (không có row Supabase): thực thi pure engine local.
+ * - Cloud child: MỌI thao tác `weekly10` (Kid + Parent) và mọi thay đổi cấu hình bổn phận
+ *   (`sync_parent_tasks`: Planner, Onboarding, Journey, Timetable) đều đi qua RPC
+ *   `weekly10_dispatch(...)` với FOR UPDATE + CAS + Idempotency + verify_parent_pin().
+ * - P0-01 / P0-02: Pure functional state mergers bảo vệ cả RPC lẫn Realtime chống ghi đè
+ *   chéo hồ sơ trẻ (A -> B) và từ chối toàn bộ stale payload có revision cũ hơn.
  */
 
 import { normalizeWeekly10 } from "./weekly10";
@@ -39,6 +37,45 @@ export function mergeCommittedWeekly10State(
   const normalized = normalizeWeekly10(committedWeekly10, now);
   if (normalized.revision < curRev) return currentState;
   return { ...currentState, weekly10: normalized };
+}
+
+/**
+ * P0-02 (C4): Pure guard cho Realtime postgres_changes payload.
+ * - Từ chối ngay nếu sự kiện thuộc hồ sơ trẻ/generation khác (bé A đến muộn sau khi đổi sang bé B).
+ * - Từ chối nếu savedAt không mới hơn lần ghi cuối.
+ * - Từ chối TOÀN BỘ stale payload nếu remote `weekly10.revision` < current `weekly10.revision`
+ *   HOẶC remote `tasksRevision` < current `tasksRevision` (không thay bất kỳ field nào bằng payload cũ!).
+ */
+export function mergeRealtimeRemoteState(
+  prevState,
+  remoteState,
+  { expectedChildId, currentChildId, expectedGen, currentGen, lastSavedAt = 0, migrateFn = (x) => x } = {}
+) {
+  if (!prevState || !remoteState || typeof remoteState !== "object") {
+    return { state: prevState, applied: false };
+  }
+  if (expectedChildId !== currentChildId || expectedGen !== currentGen) {
+    return { state: prevState, applied: false };
+  }
+  const remoteSavedAt = Number(remoteState.savedAt || 0);
+  if (remoteSavedAt <= Number(lastSavedAt || 0)) {
+    return { state: prevState, applied: false };
+  }
+
+  const migrated = migrateFn(remoteState);
+  const prevW10Rev = Number.isInteger(prevState.weekly10?.revision) ? prevState.weekly10.revision : -1;
+  const remoteW10Rev = Number.isInteger(migrated?.weekly10?.revision) ? migrated.weekly10.revision : 0;
+  if (remoteW10Rev < prevW10Rev) {
+    return { state: prevState, applied: false };
+  }
+
+  const prevTasksRev = Number.isInteger(prevState.tasksRevision) ? prevState.tasksRevision : 0;
+  const remoteTasksRev = Number.isInteger(migrated?.tasksRevision) ? migrated.tasksRevision : 0;
+  if (remoteTasksRev < prevTasksRev) {
+    return { state: prevState, applied: false };
+  }
+
+  return { state: migrated, applied: true, savedAt: remoteSavedAt || Date.now() };
 }
 
 /**
@@ -112,5 +149,96 @@ export async function dispatchWeekly10Action({
   return {
     state: { ...prevState, weekly10: committedW10 },
     result: { success: true, committedByServer: true, ...meta },
+  };
+}
+
+/**
+ * P1-01 (C4): Versioned & Idempotent Parent Tasks Configuration Sync.
+ * - Cloud child: gửi `sync_parent_tasks` với `expectedRevision = prevState.tasksRevision ?? 0` + `eventId` + `parentPin`,
+ *   CHỜ server ACK trước khi trả thành công; gặp `CONFLICT_STALE_TASKS_REVISION` trả kèm snapshot mới nhất từ server.
+ * - Local/Demo child: tăng `tasksRevision` cục bộ và trả ngay.
+ */
+export async function dispatchParentTasksSync({
+  supabase,
+  isCloudChild,
+  childId,
+  parentPin = null,
+  prevState,
+  nextTasks,
+  extraState = {},
+  initialState = null,
+  eventId,
+}) {
+  if (!prevState) {
+    return { result: { success: false, error: "NO_STATE" } };
+  }
+
+  const curTasksRev = Number.isInteger(prevState.tasksRevision) ? prevState.tasksRevision : 0;
+
+  if (!isCloudChild || !supabase) {
+    return {
+      committedPatch: {
+        ...extraState,
+        tasks: nextTasks,
+        tasksRevision: curTasksRev + 1,
+      },
+      result: { success: true, tasksRevision: curTasksRev + 1 },
+    };
+  }
+
+  if (!parentPin || typeof parentPin !== "string") {
+    return { result: { success: false, error: "UNAUTHORIZED_PARENT_PIN" } };
+  }
+
+  const payload = {
+    tasks: nextTasks,
+    ...extraState,
+    ...(initialState ? { initialState } : {}),
+  };
+
+  const { data, error } = await supabase.rpc("weekly10_dispatch", {
+    p_child_id: childId,
+    p_action: "sync_parent_tasks",
+    p_payload: payload,
+    p_expected_revision: curTasksRev,
+    p_event_id: eventId || "",
+    p_parent_pin: parentPin,
+  });
+
+  if (error) {
+    return { result: { success: false, error: "RPC_TRANSPORT_ERROR", message: error.message } };
+  }
+
+  if (!data?.ok) {
+    const hasConflictSnapshot = Array.isArray(data?.current_tasks) && Number.isInteger(data?.current_tasks_revision);
+    return {
+      syncedFromServer: hasConflictSnapshot,
+      conflictPatch: hasConflictSnapshot
+        ? {
+            tasks: data.current_tasks,
+            tasksRevision: data.current_tasks_revision,
+            ...(data.current_timetable !== undefined ? { timetable: data.current_timetable } : {}),
+            ...(data.current_journey !== undefined ? { journey: data.current_journey } : {}),
+          }
+        : null,
+      result: {
+        success: false,
+        error: data?.error || "RPC_REJECTED",
+        currentTasksRevision: data?.current_tasks_revision,
+      },
+    };
+  }
+
+  return {
+    committedPatch: {
+      ...extraState,
+      tasks: Array.isArray(data.tasks) ? data.tasks : nextTasks,
+      tasksRevision: Number.isInteger(data.tasksRevision) ? data.tasksRevision : curTasksRev + 1,
+    },
+    result: {
+      success: true,
+      committedByServer: true,
+      tasksRevision: Number.isInteger(data.tasksRevision) ? data.tasksRevision : curTasksRev + 1,
+    },
   };
 }

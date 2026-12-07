@@ -206,9 +206,10 @@ export default function ApprovalTab() {
                 </div>
                 <button
                   type="button"
-                  onClick={() => {
-                    splitTask(task.id);
-                    showFlash(`Đã tạo bản nhỏ hơn cho "${task.title}".`);
+                  onClick={async () => {
+                    const r = await splitTask(task.id);
+                    if (r?.success) showFlash(`Đã tạo bản nhỏ hơn cho "${task.title}".`);
+                    else if (r?.error === "CONFLICT_STALE_TASKS_REVISION") showFlash("Danh sách nhiệm vụ vừa thay đổi trên thiết bị khác — đã tải bản mới nhất.");
                   }}
                   className="min-h-tap flex-shrink-0 bg-forest text-white text-scale-2xs font-bold px-3 rounded-xl active:scale-95 transition-transform"
                 >
