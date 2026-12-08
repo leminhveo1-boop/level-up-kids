@@ -1,6 +1,6 @@
 "use client";
 
-import { getSupabase } from "@/lib/supabase/client";
+import { apiFetch, isCloudEnabled } from "@/lib/api/client";
 
 function urlBase64ToUint8Array(base64String) {
   const padding = "=".repeat((4 - (base64String.length % 4)) % 4);
@@ -15,13 +15,12 @@ export function isPushSupported() {
 }
 
 /**
- * Ask permission, subscribe this device, persist to Supabase.
+ * Ask permission, subscribe this device, persist to Cloudflare D1 via /api/push.
  * @param {"parent"|"child"} audience
  * @returns {Promise<{success: boolean, error?: string}>}
  */
 export async function enablePush(audience = "parent") {
-  const supabase = getSupabase();
-  if (!supabase) return { success: false, error: "CLOUD_DISABLED" };
+  if (!isCloudEnabled()) return { success: false, error: "CLOUD_DISABLED" };
   if (!isPushSupported()) return { success: false, error: "UNSUPPORTED" };
 
   const vapid = process.env.NEXT_PUBLIC_VAPID_PUBLIC_KEY;
@@ -37,31 +36,30 @@ export async function enablePush(audience = "parent") {
   });
 
   const json = sub.toJSON();
-  const { data: userData } = await supabase.auth.getUser();
-  if (!userData?.user) return { success: false, error: "NOT_AUTHENTICATED" };
-
-  const { error } = await supabase.from("push_subscriptions").upsert(
-    {
-      user_id: userData.user.id,
+  const { ok, data, error } = await apiFetch("/api/push", {
+    method: "POST",
+    body: {
       audience,
       endpoint: json.endpoint,
-      p256dh: json.keys.p256dh,
-      auth: json.keys.auth,
+      p256dh: json.keys?.p256dh,
+      auth: json.keys?.auth,
     },
-    { onConflict: "endpoint" }
-  );
-  if (error) return { success: false, error: error.message };
+  });
+  if (error || !ok || !data?.success) {
+    return { success: false, error: data?.error || error || "PUSH_SUBSCRIBE_FAILED" };
+  }
   return { success: true };
 }
 
-/** Unsubscribe this device and remove from Supabase. */
+/** Unsubscribe this device and remove from Cloudflare D1. */
 export async function disablePush() {
-  const supabase = getSupabase();
   if (!isPushSupported()) return { success: false, error: "UNSUPPORTED" };
   const registration = await navigator.serviceWorker.ready;
   const sub = await registration.pushManager.getSubscription();
   if (sub) {
-    if (supabase) await supabase.from("push_subscriptions").delete().eq("endpoint", sub.endpoint);
+    if (isCloudEnabled()) {
+      await apiFetch("/api/push", { method: "DELETE", body: { endpoint: sub.endpoint } });
+    }
     await sub.unsubscribe();
   }
   return { success: true };

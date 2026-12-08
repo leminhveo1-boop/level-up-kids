@@ -10,6 +10,8 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "test:e2e": "playwright test",
+    "d1:migrate:local": "wrangler d1 migrations apply level-up-kids-db --local",
+    "d1:migrate:remote": "wrangler d1 migrations apply level-up-kids-db --remote",
     "cf:build": "opennextjs-cloudflare build",
     "cf:preview": "opennextjs-cloudflare build && opennextjs-cloudflare preview",
     "cf:deploy": "opennextjs-cloudflare build && opennextjs-cloudflare deploy",
@@ -18,13 +20,12 @@
     "generate:pwa-icons": "node scripts/render-icons.mjs"
   },
   "dependencies": {
-    "@supabase/ssr": "^0.12.0",
-    "@supabase/supabase-js": "^2.110.0",
     "canvas-confetti": "^1.9.4",
     "lucide-react": "^1.16.0",
     "next": "^15.5.20",
     "react": "^18",
-    "react-dom": "^18"
+    "react-dom": "^18",
+    "web-push": "^3.6.7"
   },
   "devDependencies": {
     "@opennextjs/cloudflare": "^1.20.1",
@@ -37,7 +38,6 @@
     "tailwindcss": "^3.4.1",
     "typescript": "^6.0.3",
     "vitest": "^4.1.9",
-    "web-push": "^3.6.7",
     "wrangler": "^4.106.0"
   }
 }

@@ -10,6 +10,27 @@
 
 import { normalizeWeekly10 } from "./weekly10";
 
+async function callWeekly10Server(rpcClient, params) {
+  if (rpcClient && typeof rpcClient.rpc === "function") {
+    return rpcClient.rpc("weekly10_dispatch", params);
+  }
+  try {
+    const res = await fetch("/api/weekly10/dispatch", {
+      method: "POST",
+      credentials: "include",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(params),
+    });
+    const data = await res.json().catch(() => null);
+    if (!res.ok && !data) {
+      return { data: null, error: { message: `HTTP_${res.status}` } };
+    }
+    return { data, error: null };
+  } catch (err) {
+    return { data: null, error: { message: err?.message || "NETWORK_ERROR" } };
+  }
+}
+
 const PARENT_ONLY_ACTIONS = new Set([
   "record_violation",
   "undo_last_event",
@@ -104,7 +125,7 @@ export async function dispatchDailyReset({
     todayReview: null,
   });
 
-  if (!isCloudChild || !supabase) {
+  if (!isCloudChild) {
     return {
       committedPatch: buildLocalDailyFields(resetState, curTasksRev + 1),
       result: { success: true, tasksRevision: curTasksRev + 1 },
@@ -129,7 +150,7 @@ export async function dispatchDailyReset({
     bossDefeated: resetState.bossDefeated,
   };
 
-  const { data, error } = await supabase.rpc("weekly10_dispatch", {
+  const { data, error } = await callWeekly10Server(supabase, {
     p_child_id: childId,
     p_action: "apply_daily_reset",
     p_payload: payload,
@@ -341,7 +362,7 @@ export async function dispatchWeekly10Action({
   }
 
   // Local-only hoặc Demo child: thực thi pure domain engine cục bộ
-  if (!isCloudChild || !supabase) {
+  if (!isCloudChild) {
     if (typeof localMutateFn !== "function") {
       return { state: prevState, result: { success: false, error: "MISSING_LOCAL_MUTATOR" } };
     }
@@ -357,7 +378,7 @@ export async function dispatchWeekly10Action({
   const curW10 = normalizeWeekly10(prevState.weekly10, now);
   const expectedRevision = curW10.revision;
 
-  const { data, error } = await supabase.rpc("weekly10_dispatch", {
+  const { data, error } = await callWeekly10Server(supabase, {
     p_child_id: childId,
     p_action: action,
     p_payload: payload || {},
@@ -418,7 +439,7 @@ export async function dispatchParentTasksSync({
 
   const curTasksRev = Number.isInteger(prevState.tasksRevision) ? prevState.tasksRevision : 0;
 
-  if (!isCloudChild || !supabase) {
+  if (!isCloudChild) {
     return {
       committedPatch: {
         ...extraState,
@@ -439,7 +460,7 @@ export async function dispatchParentTasksSync({
     ...(initialState ? { initialState } : {}),
   };
 
-  const { data, error } = await supabase.rpc("weekly10_dispatch", {
+  const { data, error } = await callWeekly10Server(supabase, {
     p_child_id: childId,
     p_action: "sync_parent_tasks",
     p_payload: payload,

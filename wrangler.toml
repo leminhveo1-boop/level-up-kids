@@ -1,21 +1,52 @@
-# Cloudflare Worker config for Level Up Kids (Next.js via @opennextjs/cloudflare)
+# Cloudflare Worker config for Level Up Kids (100% Cloudflare: OpenNext + D1 + Durable Objects + Cron)
 name = "level-up-kids"
-main = ".open-next/worker.js"
-compatibility_date = "2026-06-01"
+main = "src/worker.js"
+compatibility_date = "2026-12-08"
 compatibility_flags = ["nodejs_compat"]
 
 [assets]
 binding = "ASSETS"
 directory = ".open-next/assets"
 
-# Secrets (set via `wrangler secret put <NAME>` or CF dashboard — NEVER commit values):
-#   SUPABASE_SERVICE_ROLE_KEY
+[observability]
+enabled = true
+
+[observability.traces]
+enabled = true
+
+[[d1_databases]]
+binding = "DB"
+database_name = "level-up-kids-db"
+database_id = "8d05050b-d2f9-4921-9d8d-07690fd672a6"
+migrations_dir = "migrations"
+
+[[durable_objects.bindings]]
+name = "FAMILY_REALTIME"
+class_name = "FamilyRealtimeDO"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["FamilyRealtimeDO"]
+
+# 1 Cloudflare Cron Trigger duy nhất (chạy đầu mỗi giờ UTC, phân nhánh trong src/worker.js):
+#   03:00 UTC (10:00 VN daily)  -> lifecycle emails (welcome/day3/week4)
+#   12:00 UTC Sun (19:00 VN CN) -> weekly family report email
+#   13:00 UTC (20:00 VN daily)  -> evening Web Push reminder to parents
+#   17:00 UTC (00:00 VN daily)  -> expire lapsed premium accounts
+[triggers]
+crons = ["0 * * * *"]
+
+# Secrets (set via `wrangler secret put <NAME>` — NEVER commit values):
 #   SEPAY_WEBHOOK_API_KEY
 #   SEPAY_WEBHOOK_SECRET
+#   RESEND_API_KEY
+#   VAPID_PRIVATE_KEY
+#   VAPID_SUBJECT
+#   CRON_SECRET
 
 [vars]
-NEXT_PUBLIC_SUPABASE_URL = "https://mqgfdotuywgxpoiezpmj.supabase.co"
-NEXT_PUBLIC_SUPABASE_ANON_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Im1xZ2Zkb3R1eXdneHBvaWV6cG1qIiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODI5NDk0NjIsImV4cCI6MjA5ODUyNTQ2Mn0.fqH1t2PUJUS7iZKLi0Az9Ig3ttQbamrYX7huxhEZJS4"
+NEXT_PUBLIC_CLOUD_MODE = "1"
+APP_URL = "https://level-up-kids.buithelong.workers.dev"
 PREMIUM_PRICE_VND = 199000
 PREMIUM_DAYS_PER_PERIOD = 365
 NEXT_PUBLIC_PREMIUM_PRICE_VND = 199000

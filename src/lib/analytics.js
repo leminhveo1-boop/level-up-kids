@@ -1,6 +1,6 @@
 "use client";
 
-import { getSupabase } from "@/lib/supabase/client";
+import { isCloudEnabled } from "@/lib/api/client";
 
 const SESSION_KEY = "luk_session_id";
 
@@ -18,15 +18,10 @@ function getSessionId() {
 }
 
 /**
- * Fire-and-forget funnel event. No-op when Supabase is not configured.
- * Funnel names: demo_start, paywall_view, signup_success, signin_success,
- * code_redeemed, child_created, onboarding_completed.
- * @param {string} name
- * @param {object} [props]
+ * Fire-and-forget funnel event gửi về /api/analytics (Cloudflare D1).
  */
 export function track(name, props) {
-  const supabase = getSupabase();
-  if (!supabase) return;
+  if (!isCloudEnabled() || typeof fetch === "undefined") return;
 
   const payload = {
     name,
@@ -34,12 +29,11 @@ export function track(name, props) {
     props: props || null,
   };
 
-  // attach user when logged in; never block the UI on analytics
-  supabase.auth
-    .getUser()
-    .then(({ data }) =>
-      supabase.from("events").insert({ ...payload, user_id: data?.user?.id || null })
-    )
-    .then(() => {})
-    .catch(() => {});
+  fetch("/api/analytics", {
+    method: "POST",
+    credentials: "include",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+    keepalive: true,
+  }).catch(() => {});
 }

@@ -1,4 +1,5 @@
-import { getSupabaseAdmin } from "@/lib/supabase/admin";
+import { getCfEnv, getDb } from "@/lib/server/cf";
+import { activateFromPaymentServer, logUnmatchedPaymentServer } from "@/lib/server/billing";
 import { parsePaymentCode } from "@/lib/payments";
 
 const SIGNATURE_MAX_AGE_SEC = 300; // reject webhooks older than 5 minutes (replay guard)
@@ -27,7 +28,6 @@ async function verifyHmac(signatureHeader, timestampHeader, rawBody, secret) {
   const mac = await crypto.subtle.sign("HMAC", key, encoder.encode(`${timestampHeader}.${rawBody}`));
   const computedHex = [...new Uint8Array(mac)].map((b) => b.toString(16).padStart(2, "0")).join("");
 
-  // constant-time-ish compare
   if (computedHex.length !== expectedHex.length) return false;
   let diff = 0;
   for (let i = 0; i < computedHex.length; i++) diff |= computedHex.charCodeAt(i) ^ expectedHex.charCodeAt(i);
@@ -35,24 +35,22 @@ async function verifyHmac(signatureHeader, timestampHeader, rawBody, secret) {
 }
 
 /**
- * SePay webhook — bank transfer IPN (https://developer.sepay.vn).
- * Auth: HMAC-SHA256 headers (X-Sepay-Signature/X-Sepay-Timestamp) — preferred,
- *       or legacy "Authorization: Apikey <key>".
- * Response contract: HTTP 200 + {"success": true} for every processed event
- * (business-level rejections are logged to `payments` for reconciliation).
+ * SePay webhook — bank transfer IPN (https://developer.sepay.vn) chạy trực tiếp trên Cloudflare D1.
  */
 export async function POST(request) {
   const rawBody = await request.text();
+  const env = await getCfEnv().catch(() => ({}));
 
-  // ---- authenticate: HMAC first, legacy Apikey fallback ----
+  const hmacSecret = env?.SEPAY_WEBHOOK_SECRET || process.env.SEPAY_WEBHOOK_SECRET;
+  const legacyKey = env?.SEPAY_WEBHOOK_API_KEY || process.env.SEPAY_WEBHOOK_API_KEY;
+
   const hmacOk = await verifyHmac(
     request.headers.get("x-sepay-signature"),
     request.headers.get("x-sepay-timestamp"),
     rawBody,
-    process.env.SEPAY_WEBHOOK_SECRET
+    hmacSecret
   );
 
-  const legacyKey = process.env.SEPAY_WEBHOOK_API_KEY;
   const apikeyOk = Boolean(
     legacyKey && legacyKey !== "CHANGE_ME" && request.headers.get("authorization") === `Apikey ${legacyKey}`
   );
@@ -68,7 +66,6 @@ export async function POST(request) {
     return Response.json({ success: false, error: "INVALID_JSON" }, { status: 400 });
   }
 
-  // Only inbound transfers are relevant
   if (payload.transferType && payload.transferType !== "in") {
     return Response.json({ success: true, status: "ignored_outgoing" });
   }
@@ -81,44 +78,29 @@ export async function POST(request) {
     return Response.json({ success: false, error: "MISSING_TX_ID" }, { status: 400 });
   }
 
-  // ---- extract payment code (LUK + 8 alphanumerics) from transfer content ----
+  const db = await getDb();
   const paymentCode = parsePaymentCode(content);
 
-  const supabase = getSupabaseAdmin();
-
   if (!paymentCode) {
-    // log unmatched for manual reconciliation
-    await supabase.from("payments").upsert(
-      {
-        sepay_tx_id: txId,
-        amount,
-        transfer_content: content,
-        status: "unmatched",
-        raw: payload,
-      },
-      { onConflict: "sepay_tx_id", ignoreDuplicates: true }
-    );
+    await logUnmatchedPaymentServer(db, { txId, amount, content, raw: payload });
     return Response.json({ success: true, status: "unmatched" });
   }
 
-  const minAmount = Number(process.env.PREMIUM_PRICE_VND) || 199000;
-  const daysPerPeriod = Number(process.env.PREMIUM_DAYS_PER_PERIOD) || 365;
+  const minAmount = Number(env?.PREMIUM_PRICE_VND || process.env.PREMIUM_PRICE_VND) || 199000;
+  const daysPerPeriod = Number(env?.PREMIUM_DAYS_PER_PERIOD || process.env.PREMIUM_DAYS_PER_PERIOD) || 365;
 
-  const { data, error } = await supabase.rpc("activate_from_payment", {
-    p_payment_code: paymentCode,
-    p_amount: amount,
-    p_tx_id: txId,
-    p_content: content,
-    p_raw: payload,
-    p_min_amount: minAmount,
-    p_days_per_period: daysPerPeriod,
-  });
-
-  if (error) {
-    return Response.json({ success: false, error: error.message }, { status: 500 });
+  try {
+    const data = await activateFromPaymentServer(db, {
+      paymentCode,
+      amount,
+      txId,
+      content,
+      raw: payload,
+      minAmount,
+      daysPerPeriod,
+    });
+    return Response.json({ success: true, ...data });
+  } catch (err) {
+    return Response.json({ success: false, error: err?.message || "WEBHOOK_ERROR" }, { status: 500 });
   }
-
-  // SePay contract: 200 + success=true means "received & processed" —
-  // business rejections (amount too low, code not found) are logged, not retried
-  return Response.json({ success: true, ...(data ?? {}) });
 }

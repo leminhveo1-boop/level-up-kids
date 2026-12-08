@@ -3,7 +3,7 @@
 import { useState, useEffect, useCallback } from "react";
 import { useRouter } from "next/navigation";
 import { useAuth } from "@/context/AuthContext";
-import { getSupabase } from "@/lib/supabase/client";
+import { apiFetch } from "@/lib/api/client";
 import Card from "@/ui/Card";
 import Button from "@/ui/Button";
 import Pill from "@/ui/Pill";
@@ -91,7 +91,6 @@ function StatCard({ label, value, highlight }) {
 // ─── ActionForm — cấp / đặt hạn / thu hồi ───────────────────────────────────
 
 function ActionForm({ profileId, action, onClose, onSuccess }) {
-  const supabase = getSupabase();
   const [days, setDays] = useState("365");
   const [dateStr, setDateStr] = useState("");
   const [reason, setReason] = useState("");
@@ -105,35 +104,41 @@ function ActionForm({ profileId, action, onClose, onSuccess }) {
   const handleSubmit = useCallback(
     async (e) => {
       e.preventDefault();
-      if (!supabase) return;
       setErr(null);
       setOk(null);
       setLoading(true);
       try {
-        let data, error;
-        if (action === "grant") {
-          ({ data, error } = await supabase.rpc("admin_grant_premium", {
-            p_profile_id: profileId,
-            p_days: Number(days),
-            p_reason: reason,
-            p_amount: amount ? Number(amount) : 0,
-            p_tx_ref: txRef || null,
-          }));
-        } else if (action === "set_until") {
-          ({ data, error } = await supabase.rpc("admin_set_premium_until", {
-            p_profile_id: profileId,
-            p_until: new Date(dateStr).toISOString(),
-            p_reason: reason,
-          }));
-        } else if (action === "revoke") {
-          ({ data, error } = await supabase.rpc("admin_revoke_premium", {
-            p_profile_id: profileId,
-            p_reason: reason,
-          }));
-        }
-        if (error) {
-          setErr(mapError(error.message));
+        const body =
+          action === "grant"
+            ? {
+                op: "grant",
+                profileId,
+                days: Number(days),
+                reason,
+                amount: amount ? Number(amount) : 0,
+                txRef: txRef || null,
+              }
+            : action === "set_until"
+            ? {
+                op: "set_until",
+                profileId,
+                until: new Date(dateStr).toISOString(),
+                reason,
+              }
+            : {
+                op: "revoke",
+                profileId,
+                reason,
+              };
+
+        const { ok: httpOk, data: resJson, error: netErr } = await apiFetch("/api/admin", {
+          method: "POST",
+          body,
+        });
+        if (netErr || !httpOk || resJson?.error) {
+          setErr(mapError(resJson?.error || netErr));
         } else {
+          const data = resJson?.data;
           const msg =
             action === "grant"
               ? `Đã cấp ${days} ngày (hết hạn ${fmtDate(data?.premium_until)})`
@@ -149,7 +154,7 @@ function ActionForm({ profileId, action, onClose, onSuccess }) {
         setLoading(false);
       }
     },
-    [supabase, action, profileId, days, dateStr, reason, amount, txRef, onSuccess]
+    [action, profileId, days, dateStr, reason, amount, txRef, onSuccess]
   );
 
   const title =
@@ -339,7 +344,6 @@ function FamilyRow({ row, onRefresh }) {
 export default function AdminPage() {
   const router = useRouter();
   const { authLoaded, user, profile } = useAuth();
-  const supabase = getSupabase();
 
   // stats
   const [stats, setStats] = useState(null);
@@ -384,13 +388,12 @@ export default function AdminPage() {
   // ─── handlers ───────────────────────────────────────────────────────────────
 
   async function loadStats() {
-    if (!supabase) return;
     setStatsLoading(true);
     setStatsErr(null);
     try {
-      const { data, error } = await supabase.rpc("admin_stats");
-      if (error) setStatsErr(mapError(error.message));
-      else setStats(data);
+      const { ok, data: resJson, error } = await apiFetch("/api/admin?op=stats");
+      if (error || !ok || resJson?.error) setStatsErr(mapError(resJson?.error || error));
+      else setStats(resJson?.data);
     } catch (e) {
       setStatsErr(e?.message || "Có lỗi xảy ra");
     } finally {
@@ -400,16 +403,14 @@ export default function AdminPage() {
 
   async function handleSearch(e) {
     e && e.preventDefault();
-    if (!supabase || query.trim().length < 2) return;
+    if (query.trim().length < 2) return;
     setSearchLoading(true);
     setSearchErr(null);
     setSearchResults(null);
     try {
-      const { data, error } = await supabase.rpc("admin_search_families", {
-        p_q: query.trim(),
-      });
-      if (error) setSearchErr(mapError(error.message));
-      else setSearchResults(data || []);
+      const { ok, data: resJson, error } = await apiFetch(`/api/admin?op=families&q=${encodeURIComponent(query.trim())}`);
+      if (error || !ok || resJson?.error) setSearchErr(mapError(resJson?.error || error));
+      else setSearchResults(resJson?.data || []);
     } catch (e) {
       setSearchErr(e?.message || "Có lỗi xảy ra");
     } finally {
@@ -424,16 +425,12 @@ export default function AdminPage() {
   }
 
   async function loadPayments() {
-    if (!supabase) return;
     setPaymentsLoading(true);
     setPaymentsErr(null);
     try {
-      const { data, error } = await supabase.rpc("admin_list_payments", {
-        p_status: "unmatched",
-        p_limit: 50,
-      });
-      if (error) setPaymentsErr(mapError(error.message));
-      else setPayments(data || []);
+      const { ok, data: resJson, error } = await apiFetch("/api/admin?op=payments&status=unmatched&limit=50");
+      if (error || !ok || resJson?.error) setPaymentsErr(mapError(resJson?.error || error));
+      else setPayments(resJson?.data || []);
     } catch (e) {
       setPaymentsErr(e?.message || "Có lỗi xảy ra");
     } finally {
@@ -443,18 +440,21 @@ export default function AdminPage() {
 
   async function handleCreateCodes(e) {
     e.preventDefault();
-    if (!supabase) return;
     setCodesLoading(true);
     setCodesErr(null);
     setGeneratedCodes(null);
     try {
-      const { data, error } = await supabase.rpc("admin_create_codes", {
-        p_count: Number(codeCount),
-        p_days: Number(codeDays),
-        p_note: codeNote || null,
+      const { ok, data: resJson, error } = await apiFetch("/api/admin", {
+        method: "POST",
+        body: {
+          op: "create_codes",
+          count: Number(codeCount),
+          days: Number(codeDays),
+          note: codeNote || null,
+        },
       });
-      if (error) setCodesErr(mapError(error.message));
-      else setGeneratedCodes(data || []);
+      if (error || !ok || resJson?.error) setCodesErr(mapError(resJson?.error || error));
+      else setGeneratedCodes(resJson?.data || []);
     } catch (e) {
       setCodesErr(e?.message || "Có lỗi xảy ra");
     } finally {

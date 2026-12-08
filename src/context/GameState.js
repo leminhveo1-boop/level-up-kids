@@ -11,7 +11,7 @@ import React, {
 } from "react";
 import confetti from "canvas-confetti";
 import { useAuth } from "@/context/AuthContext";
-import { getSupabase } from "@/lib/supabase/client";
+import { apiFetch, subscribeChildRealtime } from "@/lib/api/client";
 import { createInitialState, reconcileRewardsForAge, BOSS_MAX_HP } from "@/lib/game/constants";
 import { createTomorrowPlan, dateKey } from "@/lib/game/planning";
 import { getScaffoldLevel, confirmScaffoldPromotion } from "@/lib/game/scaffolding";
@@ -54,7 +54,6 @@ const CUSTOM_TASK_STAT_KEY_MAP = { strength: "strength", intellect: "intellect",
 
 export function GameProvider({ children }) {
   const { authLoaded, cloudEnabled, user, activeChild, activeChildId, childProfiles, isCloudChild, verifyParentPin } = useAuth();
-  const supabase = getSupabase();
 
   const [state, setState] = useState(null);
   const [isLoaded, setIsLoaded] = useState(false);
@@ -115,15 +114,11 @@ export function GameProvider({ children }) {
 
       let cloudData = null;
       cloudRowExistsRef.current = false;
-      if (cloudEnabled && supabase && user) {
-        const { data } = await supabase
-          .from("game_states")
-          .select("state, updated_at")
-          .eq("child_id", activeChildId)
-          .maybeSingle();
-        if (data?.state) {
+      if (cloudEnabled && user && !String(activeChildId).startsWith("local_")) {
+        const { ok, data } = await apiFetch(`/api/game-state/${encodeURIComponent(activeChildId)}`);
+        if (ok && data?.state) {
           cloudRowExistsRef.current = true;
-          cloudData = { ...data.state, savedAt: new Date(data.updated_at).getTime() };
+          cloudData = { ...data.state, savedAt: data.updatedAt ? new Date(data.updatedAt).getTime() : Date.now() };
         }
       }
       if (cancelled) return;
@@ -171,10 +166,9 @@ export function GameProvider({ children }) {
 
       // B02 + P0-02: với cloud child, server sở hữu revision và rollover tuần qua weekly10_dispatch('ensure_week');
       // chỉ local child mới roll cục bộ để không bao giờ lệch revision với DB.
-      const childIsCloud = cloudEnabled && supabase && user && !String(activeChildId).startsWith("local_");
+      const childIsCloud = cloudEnabled && user && !String(activeChildId).startsWith("local_");
       if (childIsCloud) {
         const ensured = await dispatchWeekly10Action({
-          supabase,
           isCloudChild: true,
           childId: activeChildId,
           action: "ensure_week",
@@ -199,7 +193,7 @@ export function GameProvider({ children }) {
     return () => {
       cancelled = true;
     };
-  }, [authLoaded, activeChildId, activeChild, cloudEnabled, supabase, user]);
+  }, [authLoaded, activeChildId, activeChild, cloudEnabled, user]);
 
   // ---------------- SAVE (localStorage immediate + cloud debounced) ----------------
   useEffect(() => {
@@ -218,7 +212,7 @@ export function GameProvider({ children }) {
       /* storage full/unavailable — cloud sync still covers persistence */
     }
 
-    if (cloudEnabled && supabase && user && !String(reqChildId).startsWith("local_")) {
+    if (cloudEnabled && user && !String(reqChildId).startsWith("local_")) {
       clearTimeout(syncTimerRef.current);
       // P0-02 (C8): Không đẩy snapshot của ngày cũ lên cloud khi đang chờ Daily Reset
       const todayKey = weekly10System.vnDateKey(new Date());
@@ -231,24 +225,34 @@ export function GameProvider({ children }) {
         const liveToday = weekly10System.vnDateKey(new Date());
         if (toSave.lastResetDate && toSave.lastResetDate < liveToday) return;
         if (liveCur && (liveCur.tasksRevision || 0) > (toSave.tasksRevision || 0)) return;
-        const nowIso = new Date().toISOString();
-        // P0-01: Tách đường UPDATE runtime khỏi INSERT khởi tạo (và SQL trigger cũng đã hỗ trợ an toàn cả .upsert())
-        const writePromise = cloudRowExistsRef.current
-          ? supabase.from("game_states").update({ state: toSave, updated_at: nowIso }).eq("child_id", reqChildId)
-          : supabase.from("game_states").upsert({ child_id: reqChildId, state: toSave, updated_at: nowIso });
-        writePromise.then(async ({ error }) => {
-          if (error) return;
-          cloudRowExistsRef.current = true;
+
+        apiFetch(`/api/game-state/${encodeURIComponent(reqChildId)}`, {
+          method: "PUT",
+          body: { state: toSave },
+        }).then(async ({ ok, status, data }) => {
           if (activeChildIdRef.current !== reqChildId || sessionGenRef.current !== reqGen) return;
-          // P0-02 + P1-02 + P1-03: sau khi tasks đã đồng bộ lên DB, để server tự xác minh ngày VN & ghi nhận independentDays
+
+          // P0-02: Nếu server từ chối snapshot lỗi thời (409 STALE_AUTOSAVE) → tự đồng bộ lại từ server ngay!
+          if (status === 409 && data?.currentState) {
+            const remoteSavedAt = data.updatedAt ? new Date(data.updatedAt).getTime() : Date.now();
+            setState((prev) => {
+              if (activeChildIdRef.current !== reqChildId || sessionGenRef.current !== reqGen) return prev;
+              const migrated = migrateState({ ...data.currentState, savedAt: remoteSavedAt });
+              lastSavedAtRef.current = remoteSavedAt;
+              return migrated;
+            });
+            return;
+          }
+
+          if (!ok) return;
+          cloudRowExistsRef.current = true;
           const cur = stateRef.current;
           if (!cur) return;
           const today = weekly10System.vnDateKey(new Date());
           if (cur.weekly10?.lastIndependentDate === today) return;
           const checked = weekly10System.recordIndependentDay(cur, cur.tasks);
-          if (checked === cur) return; // chưa hoàn thành đủ việc hôm nay -> không gọi RPC thừa
+          if (checked === cur) return;
           const res = await dispatchWeekly10Action({
-            supabase,
             isCloudChild: true,
             childId: reqChildId,
             action: "record_independent_day",
@@ -270,48 +274,42 @@ export function GameProvider({ children }) {
       }, CLOUD_SYNC_DEBOUNCE_MS);
     }
     return () => clearTimeout(syncTimerRef.current);
-  }, [state, isLoaded, activeChildId, cloudEnabled, supabase, user]);
+  }, [state, isLoaded, activeChildId, cloudEnabled, user]);
 
-  // ---------------- V1.2: Realtime remote updates (remote approve 📲) ----------------
-  // P0-02 (C4): Kiểm tra activeChildIdRef + sessionGenRef ngay trong callback & functional updater;
-  // từ chối TOÀN BỘ stale payload nếu remote weekly10.revision hoặc tasksRevision cũ hơn.
+  // ---------------- Realtime remote updates qua Cloudflare Durable Objects ----------------
   useEffect(() => {
-    if (!isLoaded || !cloudEnabled || !supabase || !user) return;
+    if (!isLoaded || !cloudEnabled || !user) return;
     if (!activeChildId || String(activeChildId).startsWith("local_") || activeChildId === DEMO_CHILD_ID) return;
 
     const subChildId = activeChildId;
     const subGen = sessionGenRef.current;
 
-    const channel = supabase
-      .channel(`gs_${subChildId}`)
-      .on(
-        "postgres_changes",
-        { event: "UPDATE", schema: "public", table: "game_states", filter: `child_id=eq.${subChildId}` },
-        (payload) => {
-          if (activeChildIdRef.current !== subChildId || sessionGenRef.current !== subGen) return;
-          const remote = payload.new?.state;
-          if (!remote) return;
-          setState((prev) => {
-            const merged = mergeRealtimeRemoteState(prev, remote, {
-              expectedChildId: subChildId,
-              currentChildId: activeChildIdRef.current,
-              expectedGen: subGen,
-              currentGen: sessionGenRef.current,
-              lastSavedAt: lastSavedAtRef.current,
-              migrateFn: migrateState,
-            });
-            if (!merged.applied) return prev;
-            lastSavedAtRef.current = merged.savedAt;
-            return merged.state;
-          });
-        }
-      )
-      .subscribe();
+    const unsubscribe = subscribeChildRealtime(subChildId, (remote, updatedAt) => {
+      if (activeChildIdRef.current !== subChildId || sessionGenRef.current !== subGen) return;
+      if (!remote) return;
+      const remoteWithTs = {
+        ...remote,
+        savedAt: Math.max(Number(remote.savedAt || 0), updatedAt ? new Date(updatedAt).getTime() : Date.now()),
+      };
+      setState((prev) => {
+        const merged = mergeRealtimeRemoteState(prev, remoteWithTs, {
+          expectedChildId: subChildId,
+          currentChildId: activeChildIdRef.current,
+          expectedGen: subGen,
+          currentGen: sessionGenRef.current,
+          lastSavedAt: lastSavedAtRef.current,
+          migrateFn: migrateState,
+        });
+        if (!merged.applied) return prev;
+        lastSavedAtRef.current = merged.savedAt;
+        return merged.state;
+      });
+    });
 
     return () => {
-      supabase.removeChannel(channel);
+      unsubscribe();
     };
-  }, [isLoaded, cloudEnabled, supabase, user, activeChildId]);
+  }, [isLoaded, cloudEnabled, user, activeChildId]);
 
   // ---------------- Screen-time absolute timer tick ----------------
   // Ticks a LOCAL state every 500ms instead of `state` itself, so the
@@ -348,11 +346,10 @@ export function GameProvider({ children }) {
     if (loadedChildRef.current !== activeChildId) return;
     const todayStr = weekly10System.vnDateKey(new Date());
     if (state.lastResetDate && state.lastResetDate !== todayStr) {
-      if (isCloudChild && supabase && activeChildId !== DEMO_CHILD_ID) {
+      if (isCloudChild && activeChildId !== DEMO_CHILD_ID) {
         const reqChildId = activeChildId;
         const reqGen = sessionGenRef.current;
         runDailyResetWithBoundedRetry({
-          supabase,
           isCloudChild: true,
           childId: reqChildId,
           initialState: state,
@@ -380,7 +377,7 @@ export function GameProvider({ children }) {
       setState((prev) => (prev ? { ...prev, lastResetDate: todayStr } : prev));
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isLoaded, state?.lastResetDate, state?.tasksRevision, activeChildId, isCloudChild, supabase]);
+  }, [isLoaded, state?.lastResetDate, state?.tasksRevision, activeChildId, isCloudChild]);
 
   // ---------------- Helpers ----------------
   /** Field setter that supports both value and functional updater. */
@@ -789,7 +786,6 @@ export function GameProvider({ children }) {
         toChildId,
         giftId,
         fromName: activeChild?.name || state.charName || "anh chị em",
-        supabase,
         cloudEnabled,
       });
       if (!delivery.success) {
@@ -802,7 +798,7 @@ export function GameProvider({ children }) {
       const toName = childProfiles.find((c) => c.id === toChildId)?.name || "anh chị em";
       return { success: true, message: `Đã gửi quà cho ${toName}! 🎁`, gift: result.gift };
     },
-    [state, activeChildId, activeChild, childProfiles, supabase, cloudEnabled]
+    [state, activeChildId, activeChild, childProfiles, cloudEnabled]
   );
 
   const markReceivedGiftsRead = useCallback(() => {
@@ -869,7 +865,6 @@ export function GameProvider({ children }) {
       const reqGen = sessionGenRef.current;
       const pinToUse = pinOverride || parentSessionPinRef.current;
       const synced = await dispatchParentTasksSync({
-        supabase,
         isCloudChild,
         childId: reqChildId,
         parentPin: pinToUse,
@@ -913,7 +908,7 @@ export function GameProvider({ children }) {
       }
       return synced.result || { success: false, error: "SYNC_FAILED" };
     },
-    [isCloudChild, supabase, activeChildId]
+    [isCloudChild, activeChildId]
   );
 
   const addCustomTask = useCallback(
@@ -1076,7 +1071,6 @@ export function GameProvider({ children }) {
       const reqGen = sessionGenRef.current;
       const eventId = makeUniqueId(eventPrefix);
       const committed = await dispatchWeekly10Action({
-        supabase,
         isCloudChild,
         childId: reqChildId,
         action,
@@ -1114,7 +1108,7 @@ export function GameProvider({ children }) {
       }
       return committed.result;
     },
-    [supabase, isCloudChild, activeChildId]
+    [isCloudChild, activeChildId]
   );
 
   const recordWeekly10Violation = useCallback(

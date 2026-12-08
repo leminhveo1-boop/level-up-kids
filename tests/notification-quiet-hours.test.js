@@ -1,5 +1,5 @@
 import { describe, expect, test } from "vitest";
-import { isNotificationQuietTime } from "../supabase/functions/_shared/quiet-hours";
+import { isNotificationQuietTime } from "@/lib/server/cronJobs";
 
 function atVietnamTime(hour, minute = 0) {
   return new Date(Date.UTC(2026, 6, 27, hour - 7, minute));
